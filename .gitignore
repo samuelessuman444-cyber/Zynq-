@@ -1,0 +1,11 @@
+node_modules/
+build/
+dist/
+coverage/
+uploads/
+logs/
+DRAFT_firestore.rules
+.DS_Store
+*.log
+.env*
+!.env.example

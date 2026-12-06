@@ -1,0 +1,6 @@
+{
+  "name": "ZYNQ",
+  "description": "An editorial social and micro-learning network built around the Orbit design identity.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
