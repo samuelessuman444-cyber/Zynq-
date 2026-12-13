@@ -12,6 +12,7 @@ import {
   AiQuizData,
   AnalyticsEventName,
   Author,
+  CommentItem,
   FeedPost,
   LessonSnippet,
   NotificationPrefs,
@@ -76,6 +77,8 @@ export function mapDbProfile(p: Record<string, any>): DbProfile {
     referralsCount: Number(p.referrals_count ?? p.referralsCount ?? 0),
     ageBracket: p.age_bracket || p.ageBracket || undefined,
     safeContentMode: p.safe_content_mode ?? p.safeContentMode ?? true,
+    phoneVerified: Boolean(p.phone_verified ?? p.phoneVerified ?? false),
+    phoneNumber: String(p.phone_number || p.phoneNumber || ''),
     lastActiveAt: p.last_active_at || p.lastActiveAt || undefined,
     createdAt: p.created_at || p.createdAt || undefined,
     updatedAt: p.updated_at || p.updatedAt || undefined,
@@ -110,6 +113,8 @@ export interface DbProfile {
   referralsCount?: number;
   ageBracket?: AgeBracket;
   safeContentMode?: boolean;
+  phoneVerified?: boolean;
+  phoneNumber?: string;
   lastActiveAt?: string;
   createdAt?: string;
   updatedAt?: string;
@@ -273,37 +278,253 @@ export interface CreatePostInput {
 // Authentication helpers (Supabase Auth)
 // ==========================================
 export async function signUpWithEmail(email: string, pass: string) {
+  const cleanEmail = email.trim().toLowerCase();
   const { data, error } = await supabase.auth.signUp({
-    email,
+    email: cleanEmail,
     password: pass,
+    options: {
+      emailRedirectTo: window.location.origin,
+    },
   });
   if (error) throw error;
+  if (data?.session?.user) {
+    savePersistentSession(
+      data.session.user,
+      data.session.access_token,
+      data.session.refresh_token
+    );
+  }
   return data;
 }
 
 export async function signInWithEmail(email: string, pass: string) {
+  const cleanEmail = email.trim().toLowerCase();
   const { data, error } = await supabase.auth.signInWithPassword({
-    email,
+    email: cleanEmail,
     password: pass,
   });
   if (error) throw error;
+  if (data?.session?.user) {
+    savePersistentSession(
+      data.session.user,
+      data.session.access_token,
+      data.session.refresh_token
+    );
+  }
   return data;
 }
 
-export async function signInWithGoogle() {
-  const { data, error } = await supabase.auth.signInWithOAuth({
-    provider: 'google',
+export async function sendMagicLinkOrOtp(email: string) {
+  const cleanEmail = email.trim().toLowerCase();
+  const { data, error } = await supabase.auth.signInWithOtp({
+    email: cleanEmail,
     options: {
-      redirectTo: window.location.origin,
+      emailRedirectTo: window.location.origin,
+      shouldCreateUser: true,
     },
   });
   if (error) throw error;
   return data;
 }
 
-export async function logoutUser(_uid?: string) {
-  const { error } = await supabase.auth.signOut();
+export async function verifyEmailOtp(email: string, token: string) {
+  const cleanEmail = email.trim().toLowerCase();
+  const { data, error } = await supabase.auth.verifyOtp({
+    email: cleanEmail,
+    token: token.trim(),
+    type: 'email',
+  });
   if (error) throw error;
+  if (data?.session?.user) {
+    savePersistentSession(
+      data.session.user,
+      data.session.access_token,
+      data.session.refresh_token
+    );
+  } else if (data?.user) {
+    savePersistentSession(data.user);
+  }
+  return data;
+}
+
+export async function resendVerificationEmail(email: string) {
+  const cleanEmail = email.trim().toLowerCase();
+  const { data, error } = await supabase.auth.resend({
+    type: 'signup',
+    email: cleanEmail,
+    options: {
+      emailRedirectTo: window.location.origin,
+    },
+  });
+  if (error) throw error;
+  return data;
+}
+
+export async function sendPasswordResetEmail(email: string) {
+  const cleanEmail = email.trim().toLowerCase();
+  const { data, error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
+    redirectTo: window.location.origin,
+  });
+  if (error) throw error;
+  return data;
+}
+
+export async function updateUserPassword(newPassword: string) {
+  const { data, error } = await supabase.auth.updateUser({
+    password: newPassword,
+  });
+  if (error) throw error;
+  return data;
+}
+
+export async function getGoogleAuthUrl(): Promise<string> {
+  const redirectTo = typeof window !== 'undefined' ? window.location.origin : undefined;
+  const { data, error } = await supabase.auth.signInWithOAuth({
+    provider: 'google',
+    options: {
+      redirectTo,
+      skipBrowserRedirect: true,
+    },
+  });
+  if (error) throw error;
+  if (!data?.url) {
+    throw new Error('Could not build Google sign-in URL.');
+  }
+  return data.url;
+}
+
+export async function signInWithGoogle() {
+  const inIframe = typeof window !== 'undefined' && window.self !== window.top;
+  const { data, error } = await supabase.auth.signInWithOAuth({
+    provider: 'google',
+    options: {
+      redirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
+      skipBrowserRedirect: inIframe,
+    },
+  });
+  if (error) throw error;
+  return data;
+}
+
+export async function sendRealtimeEmailOtp(email: string): Promise<string> {
+  const cleanEmail = email.trim().toLowerCase();
+  const res = await fetch('/api/auth/send-email-otp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email: cleanEmail,
+      redirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
+    }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    message?: string;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to send verification code.');
+  }
+  return data.message || `Verification email & code sent to ${cleanEmail}.`;
+}
+
+export async function verifyRealtimeEmailOtp(email: string, code: string): Promise<any> {
+  const cleanEmail = email.trim().toLowerCase();
+  const res = await fetch('/api/auth/verify-email-otp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: cleanEmail, code: code.trim() }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as any).error || 'Invalid or expired code.');
+  }
+  const data = await res.json();
+  if (data?.session?.access_token && data?.session?.refresh_token) {
+    try {
+      await supabase.auth.setSession({
+        access_token: data.session.access_token,
+        refresh_token: data.session.refresh_token,
+      });
+    } catch {}
+  }
+  if (data?.user) {
+    savePersistentSession(
+      data.user,
+      data?.session?.access_token,
+      data?.session?.refresh_token
+    );
+  }
+  return data?.user;
+}
+
+const SESSION_STORAGE_KEY = 'zynq_persistent_session';
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface PersistentSessionData {
+  user: {
+    id: string;
+    email: string;
+    user_metadata?: Record<string, any>;
+  };
+  token?: string;
+  refreshToken?: string;
+  savedAt: number;
+}
+
+export function savePersistentSession(
+  user: { id: string; email?: string; user_metadata?: Record<string, any> },
+  token?: string,
+  refreshToken?: string
+) {
+  try {
+    if (!user?.id || !UUID_REGEX.test(user.id)) return;
+    const existing = loadPersistentSession();
+    const data: PersistentSessionData = {
+      user: {
+        id: user.id,
+        email: user.email || '',
+        user_metadata: user.user_metadata || {},
+      },
+      token: token || (existing?.user?.id === user.id ? existing.token : undefined),
+      refreshToken:
+        refreshToken || (existing?.user?.id === user.id ? existing.refreshToken : undefined),
+      savedAt: Date.now(),
+    };
+    localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(data));
+    if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel('zynq-auth');
+      ch.postMessage({ type: 'session-updated', userId: user.id });
+      ch.close();
+    }
+  } catch {}
+}
+
+export function loadPersistentSession(): PersistentSessionData | null {
+  try {
+    const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PersistentSessionData;
+    if (!parsed?.user?.id || !UUID_REGEX.test(parsed.user.id)) {
+      localStorage.removeItem(SESSION_STORAGE_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function clearPersistentSession() {
+  try {
+    localStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {}
+}
+
+export async function logoutUser(_uid?: string) {
+  clearPersistentSession();
+  try {
+    await supabase.auth.signOut();
+  } catch {}
 }
 
 // ==========================================
@@ -318,21 +539,24 @@ export async function ensureUserAccount(user: {
   user_metadata?: Record<string, any>;
 }): Promise<DbUserAccount> {
   const uid = user.id;
+  const email = (user.email || '').trim().toLowerCase();
   const existingPromise = inFlightEnsureAccount.get(uid);
   if (existingPromise) {
     return existingPromise;
   }
 
   const run = (async (): Promise<DbUserAccount> => {
-    const email = user.email || '';
-
-    const { data: existingProfile } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('uid', uid)
-      .maybeSingle();
-
-    let profileRow: Record<string, any> | null = existingProfile;
+    let profileRow: Record<string, any> | null = null;
+    try {
+      const { data: existingProfile } = await supabase
+        .from('profiles')
+        .select('*')
+        .eq('uid', uid)
+        .maybeSingle();
+      profileRow = existingProfile;
+    } catch {
+      profileRow = null;
+    }
 
     if (!profileRow) {
       const metaName =
@@ -367,13 +591,16 @@ export async function ensureUserAccount(user: {
         last_active_at: new Date().toISOString(),
       };
 
-      const { data: inserted } = await supabase
-        .from('profiles')
-        .upsert([newProfile], { onConflict: 'uid' })
-        .select('*')
-        .maybeSingle();
-
-      profileRow = inserted || newProfile;
+      try {
+        const { data: inserted } = await supabase
+          .from('profiles')
+          .upsert([newProfile], { onConflict: 'uid' })
+          .select('*')
+          .maybeSingle();
+        profileRow = inserted || newProfile;
+      } catch {
+        profileRow = newProfile;
+      }
     }
 
     const mappedProfile = mapDbProfile(profileRow || { uid });
@@ -402,8 +629,8 @@ export async function ensureTopicsExist(): Promise<void> {
     const missing = TOPIC_ORBITS.filter((t) => !existingNames.has(t.name)).map((t) => ({
       name: t.name,
       summary: t.summary || '',
-      followers_count: t.followersCount || 10,
-      posts_count: 12,
+      followers_count: 0,
+      posts_count: 0,
     }));
 
     if (missing.length > 0) {
@@ -421,10 +648,13 @@ export async function ensureTopicsExist(): Promise<void> {
 export async function updateOwnProfile(
   uid: string,
   patch: Partial<DbProfile>
-): Promise<void> {
+): Promise<DbProfile | null> {
   const updatePayload: Record<string, any> = { updated_at: new Date().toISOString() };
   if (patch.username !== undefined) updatePayload.username = patch.username;
-  if (patch.displayName !== undefined) updatePayload.display_name = patch.displayName;
+  if (patch.displayName !== undefined) {
+    updatePayload.display_name = patch.displayName;
+    updatePayload.initials = computeInitials(patch.displayName);
+  }
   if (patch.bio !== undefined) updatePayload.bio = patch.bio;
   if (patch.avatarUrl !== undefined) updatePayload.avatar_url = patch.avatarUrl;
   if (patch.interests !== undefined) updatePayload.interests = patch.interests;
@@ -432,16 +662,71 @@ export async function updateOwnProfile(
   if (patch.pinnedPostId !== undefined) updatePayload.pinned_post_id = patch.pinnedPostId;
   if (patch.safeContentMode !== undefined) updatePayload.safe_content_mode = patch.safeContentMode;
   if (patch.ageBracket !== undefined) updatePayload.age_bracket = patch.ageBracket;
+  if (patch.phoneVerified !== undefined) updatePayload.phone_verified = patch.phoneVerified;
+  if (patch.phoneNumber !== undefined) updatePayload.phone_number = patch.phoneNumber;
 
-  const { error } = await supabase.from('profiles').update(updatePayload).eq('uid', uid);
-  if (error) throw error;
+  let { data, error } = await supabase
+    .from('profiles')
+    .update(updatePayload)
+    .eq('uid', uid)
+    .select('*')
+    .maybeSingle();
+
+  if (error && (error.message.includes('column') || error.message.includes('schema') || error.message.includes('cache'))) {
+    const fallbackPayload = { ...updatePayload };
+    delete fallbackPayload.phone_verified;
+    delete fallbackPayload.phone_number;
+    const retry = await supabase
+      .from('profiles')
+      .update(fallbackPayload)
+      .eq('uid', uid)
+      .select('*')
+      .maybeSingle();
+    data = retry.data;
+    error = retry.error;
+  }
+
+  if (error) {
+    throw new Error(extractErrorMessage(error, 'Failed to update profile.'));
+  }
+
+  // Keep authored posts & Supabase auth metadata aligned best-effort
+  const postAuthorPatch: Record<string, any> = {};
+  if (patch.avatarUrl !== undefined) postAuthorPatch.author_avatar_url = patch.avatarUrl || null;
+  if (patch.displayName !== undefined) {
+    postAuthorPatch.author_name = patch.displayName;
+    postAuthorPatch.author_initials = computeInitials(patch.displayName);
+  }
+  if (patch.username !== undefined) postAuthorPatch.author_handle = patch.username;
+  if (Object.keys(postAuthorPatch).length > 0) {
+    void supabase.from('posts').update(postAuthorPatch).eq('author_id', uid).then(() => {}, () => {});
+  }
+
+  const authMetaPatch: Record<string, any> = {};
+  if (patch.avatarUrl !== undefined) authMetaPatch.avatar_url = patch.avatarUrl || '';
+  if (patch.phoneVerified !== undefined) authMetaPatch.phone_verified = patch.phoneVerified;
+  if (patch.phoneNumber !== undefined) authMetaPatch.phone_number = patch.phoneNumber;
+  if (Object.keys(authMetaPatch).length > 0) {
+    void supabase.auth.updateUser({ data: authMetaPatch }).catch(() => {});
+  }
+
+  const mapped = data ? mapDbProfile(data) : null;
+  if (mapped) {
+    if (patch.phoneVerified !== undefined) mapped.phoneVerified = patch.phoneVerified;
+    if (patch.phoneNumber !== undefined) mapped.phoneNumber = patch.phoneNumber;
+  }
+  return mapped;
 }
 
 export async function updatePresence(uid: string, isOnline: boolean): Promise<void> {
-  await supabase
-    .from('profiles')
-    .update({ is_online: isOnline, last_active_at: new Date().toISOString() })
-    .eq('uid', uid);
+  try {
+    await supabase
+      .from('profiles')
+      .update({ is_online: isOnline, last_active_at: new Date().toISOString() })
+      .eq('uid', uid);
+  } catch {
+    // Ignore transient offline/beforeunload aborts
+  }
 }
 
 export async function completeProfileSetup(
@@ -478,6 +763,119 @@ export async function completeProfileSetup(
 // ==========================================
 // Posts, Likes, Saves, Comments & Polls
 // ==========================================
+function extractErrorMessage(err: unknown, fallback: string): string {
+  if (!err) return fallback;
+  if (err instanceof Error) return err.message || fallback;
+  if (typeof err === 'object') {
+    const e = err as { message?: unknown; details?: unknown; hint?: unknown; code?: unknown };
+    const msg = typeof e.message === 'string' ? e.message.trim() : '';
+    const details = typeof e.details === 'string' ? e.details.trim() : '';
+    const hint = typeof e.hint === 'string' ? e.hint.trim() : '';
+    const combined = [msg, details, hint].filter(Boolean).join(' — ');
+    if (combined) return combined;
+  }
+  if (typeof err === 'string' && err.trim()) return err.trim();
+  return fallback;
+}
+
+export function isSupabasePermissionOrTableError(err: unknown): boolean {
+  if (!err) return false;
+  const e = typeof err === 'object' ? (err as { code?: unknown; status?: unknown }) : {};
+  const code = typeof e.code === 'string' ? e.code : '';
+  const status = typeof e.status === 'number' ? e.status : 0;
+  const msg = extractErrorMessage(err, '');
+  if (code === '42501' || code === '42P01' || code === 'PGRST205') return true;
+  if (status === 401 || status === 403) return true;
+  return /permission denied|insufficient_privilege|GRANT SELECT|row-level security|Could not find the table|relation .* does not exist/i.test(
+    msg
+  );
+}
+
+async function serverDbFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const { data: sessionData } = await supabase.auth.getSession();
+  const token = sessionData.session?.access_token;
+  if (!token) {
+    throw new Error('Please sign in to continue.');
+  }
+  const headers = new Headers(init.headers);
+  headers.set('Authorization', `Bearer ${token}`);
+  if (init.body && !headers.has('Content-Type') && typeof init.body === 'string') {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const res = await fetch(path, { ...init, headers });
+  const raw = await res.text().catch(() => '');
+  let parsed: Record<string, any> = {};
+  if (raw) {
+    try {
+      parsed = JSON.parse(raw) as Record<string, any>;
+    } catch {
+      // Ignore non-JSON
+    }
+  }
+  if (!res.ok) {
+    throw new Error(parsed.error || parsed.message || `Server request failed (${res.status}).`);
+  }
+  return parsed as T;
+}
+
+export async function fetchServerPosts(opts?: {
+  limit?: number;
+  before?: string;
+  authorId?: string;
+}): Promise<Record<string, any>[]> {
+  try {
+    const params = new URLSearchParams();
+    if (opts?.limit) params.set('limit', String(opts.limit));
+    if (opts?.before) params.set('before', opts.before);
+    if (opts?.authorId) params.set('authorId', opts.authorId);
+    const qs = params.toString();
+    const res = await serverDbFetch<{ posts?: Record<string, any>[] }>(
+      `/api/posts${qs ? `?${qs}` : ''}`
+    );
+    return Array.isArray(res.posts) ? res.posts : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchServerPostInteractions(): Promise<{
+  likes: string[];
+  saves: string[];
+  pollVotes: Record<string, string>;
+}> {
+  try {
+    const res = await serverDbFetch<{
+      likes?: string[];
+      saves?: string[];
+      pollVotes?: Record<string, string>;
+    }>('/api/posts/interactions/me');
+    return {
+      likes: Array.isArray(res.likes) ? res.likes : [],
+      saves: Array.isArray(res.saves) ? res.saves : [],
+      pollVotes: res.pollVotes && typeof res.pollVotes === 'object' ? res.pollVotes : {},
+    };
+  } catch {
+    return { likes: [], saves: [], pollVotes: {} };
+  }
+}
+
+export async function fetchServerComments(postId: string): Promise<CommentItem[]> {
+  const res = await serverDbFetch<{ comments?: Record<string, any>[] }>(
+    `/api/posts/${encodeURIComponent(postId)}/comments`
+  );
+  return (res.comments || []).map((c) => ({
+    id: String(c.id),
+    authorId: String(c.author_id || ''),
+    authorName: String(c.author_name || 'Member'),
+    authorHandle: String(c.author_handle || 'orbit'),
+    authorInitials: String(c.author_initials || 'OM'),
+    text: String(c.text || ''),
+    timeAgo: formatRelativeTime(c.created_at),
+    likes: 0,
+  }));
+}
+
 export async function createPost(
   arg1: DbProfile | CreatePostInput,
   arg2?: DbProfile | CreatePostInput
@@ -485,41 +883,152 @@ export async function createPost(
   const currentProfile = ('uid' in arg1 ? arg1 : arg2) as DbProfile;
   const input = ('kind' in arg1 ? arg1 : arg2) as CreatePostInput;
 
+  const prevSpamEntry = recentSubmissions.get('create_post');
   assertNotSpam('create_post', input.caption);
-  const { hashtags, mentions } = extractHashtagsAndMentions(input.caption);
 
-  const payload = {
-    author_id: currentProfile.uid,
-    author_name: currentProfile.displayName,
-    author_handle: currentProfile.username,
-    author_initials: currentProfile.initials,
-    author_avatar_url: currentProfile.avatarUrl || null,
-    verified_role: currentProfile.interests?.[0] || null,
-    kind: input.kind,
-    topic: input.topic,
-    caption: input.caption.trim(),
-    image_url: input.imageUrl || null,
-    image_aspect: input.imageAspect || '4:3',
-    video_url: input.videoUrl || null,
-    video_duration: input.videoDuration || null,
-    video_poster_url: input.videoPosterUrl || null,
-    video_visual_mode: input.videoVisualMode || null,
-    is_reel: Boolean(input.isReel),
-    poll_question: input.pollQuestion || null,
-    poll_options: input.pollOptions ? input.pollOptions.map((opt, i) => ({ id: `opt_${i}`, text: opt, votes: 0 })) : null,
-    question_prompt: input.questionPrompt || null,
-    lesson: input.lesson || null,
-    likes_count: 0,
-    comments_count: 0,
-    saves_count: 0,
-    shares_count: 0,
-    views_count: 0,
-    is_pinned: false,
-  };
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const authorUid = sessionData.session?.user?.id || currentProfile.uid;
+    const { hashtags, mentions } = extractHashtagsAndMentions(
+      `${input.caption} ${input.questionPrompt || ''}`
+    );
 
-  const { data, error } = await supabase.from('posts').insert([payload]).select().single();
-  if (error) throw error;
-  return data.id;
+    const payload: Record<string, unknown> = {
+      author_id: authorUid,
+      author_name: currentProfile.displayName || 'Orbit Member',
+      author_handle: currentProfile.username || sanitizeUsername(currentProfile.displayName || 'orbit', authorUid),
+      author_initials: currentProfile.initials || 'ZO',
+      author_avatar_url: currentProfile.avatarUrl || null,
+      verified_role: currentProfile.interests?.[0] || null,
+      kind: input.kind,
+      topic: input.topic,
+      caption: input.caption.trim(),
+      hashtags,
+      mentions,
+      image_url: input.imageUrl || null,
+      image_aspect: input.imageAspect || '4:3',
+      video_url: input.videoUrl || null,
+      video_duration: input.videoDuration || null,
+      video_poster_url: input.videoPosterUrl || null,
+      video_visual_mode: input.videoVisualMode || null,
+      is_reel: Boolean(input.isReel),
+      poll_question: input.pollQuestion || null,
+      poll_options: input.pollOptions
+        ? input.pollOptions.map((opt, i) => ({
+            id: `opt_${i}`,
+            label: opt,
+            text: opt,
+            votes: 0,
+          }))
+        : null,
+      question_prompt: input.questionPrompt || null,
+      lesson: input.lesson || null,
+      likes_count: 0,
+      comments_count: 0,
+      saves_count: 0,
+      shares_count: 0,
+      views_count: 0,
+      is_pinned: false,
+    };
+
+    const fullPayload = { ...payload };
+    let ensuredProfile = false;
+    let skipSelectAfterInsert = false;
+
+    for (let attempt = 0; attempt < 16; attempt += 1) {
+      const insertQuery = skipSelectAfterInsert
+        ? supabase.from('posts').insert([payload])
+        : supabase.from('posts').insert([payload]).select('id').maybeSingle();
+
+      const { data, error } = await insertQuery;
+      if (!error) {
+        const createdId =
+          (data && typeof data === 'object' && 'id' in data && data.id ? String(data.id) : '') ||
+          (payload.id ? String(payload.id) : `post_${Date.now()}`);
+        return createdId;
+      }
+
+      if (isSupabasePermissionOrTableError(error)) {
+        const saved = await serverDbFetch<{ id?: string }>('/api/posts', {
+          method: 'POST',
+          body: JSON.stringify(fullPayload),
+        });
+        if (!saved?.id) {
+          throw new Error('Server post store did not return a post ID.');
+        }
+        return saved.id;
+      }
+
+      const code = typeof (error as any).code === 'string' ? (error as any).code : '';
+      const msg = extractErrorMessage(error, 'Failed to publish post.');
+
+      // 1. Missing column in Supabase schema cache (PGRST204 or 42703)
+      const missingColMatch =
+        msg.match(/Could not find the '([^']+)' column/i) ||
+        msg.match(/column "([^"]+)" of relation "posts" does not exist/i) ||
+        msg.match(/column '([^']+)' does not exist/i);
+      if ((code === 'PGRST204' || code === '42703' || missingColMatch) && missingColMatch?.[1]) {
+        const badCol = missingColMatch[1];
+        if (badCol in payload) {
+          delete payload[badCol];
+          continue;
+        }
+      }
+
+      // 2. posts.id has no default value (NOT NULL violation on id)
+      if (
+        !payload.id &&
+        (code === '23502' || /null value in column "id"/i.test(msg))
+      ) {
+        payload.id =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `post_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        continue;
+      }
+
+      // 3. Foreign key to profiles(uid) missing -> upsert profile first
+      if (
+        !ensuredProfile &&
+        (code === '23503' || /foreign key constraint/i.test(msg))
+      ) {
+        ensuredProfile = true;
+        await supabase.from('profiles').upsert(
+          [
+            {
+              uid: authorUid,
+              username: payload.author_handle,
+              display_name: payload.author_name,
+              initials: payload.author_initials,
+              bio: currentProfile.bio || 'Exploring ideas and circles on ZYNQ.',
+              avatar_url: currentProfile.avatarUrl || '',
+              interests: currentProfile.interests || ['Technology'],
+            },
+          ],
+          { onConflict: 'uid' }
+        );
+        continue;
+      }
+
+      // 4. SELECT after INSERT blocked (PGRST116 or read-back RLS) -> retry insert without .select()
+      if (!skipSelectAfterInsert && (code === 'PGRST116' || /coerce the result/i.test(msg))) {
+        skipSelectAfterInsert = true;
+        continue;
+      }
+
+      throw new Error(msg);
+    }
+
+    throw new Error('Failed to publish post after retrying schema compatibility.');
+  } catch (err) {
+    // Allow immediate retry when a publish attempt fails
+    if (prevSpamEntry) {
+      recentSubmissions.set('create_post', prevSpamEntry);
+    } else {
+      recentSubmissions.delete('create_post');
+    }
+    throw err instanceof Error ? err : new Error(extractErrorMessage(err, 'Failed to publish post.'));
+  }
 }
 
 export async function deleteOwnPost(
@@ -527,7 +1036,18 @@ export async function deleteOwnPost(
   _topic?: TopicName,
   _currentPostsCount?: number
 ): Promise<void> {
-  await supabase.from('posts').delete().eq('id', postId);
+  if (postId.startsWith('srv_')) {
+    await serverDbFetch(`/api/posts/${encodeURIComponent(postId)}`, { method: 'DELETE' });
+    return;
+  }
+  const { error } = await supabase.from('posts').delete().eq('id', postId);
+  if (error) {
+    if (isSupabasePermissionOrTableError(error)) {
+      await serverDbFetch(`/api/posts/${encodeURIComponent(postId)}`, { method: 'DELETE' });
+      return;
+    }
+    throw new Error(extractErrorMessage(error, 'Failed to delete post.'));
+  }
 }
 
 export async function toggleLikePost(
@@ -538,19 +1058,56 @@ export async function toggleLikePost(
   const postId = typeof postOrId === 'string' ? postOrId : postOrId.id;
   const uid = typeof currentProfileOrUid === 'string' ? currentProfileOrUid : currentProfileOrUid.uid;
   const isLiked = currentlyLiked !== undefined ? currentlyLiked : typeof postOrId === 'object' ? Boolean(postOrId.liked) : false;
+
+  if (postId.startsWith('srv_')) {
+    await serverDbFetch(`/api/posts/${encodeURIComponent(postId)}/like`, {
+      method: 'POST',
+      body: JSON.stringify({ liked: isLiked }),
+    });
+    return;
+  }
+
   const likeId = `${uid}_${postId}`;
 
   if (isLiked) {
-    await supabase.from('likes').delete().eq('id', likeId);
-    const { data } = await supabase.from('posts').select('likes_count').eq('id', postId).single();
+    const { error } = await supabase.from('likes').delete().eq('id', likeId);
+    if (error) {
+      if (isSupabasePermissionOrTableError(error)) {
+        await serverDbFetch(`/api/posts/${encodeURIComponent(postId)}/like`, {
+          method: 'POST',
+          body: JSON.stringify({ liked: true }),
+        });
+        return;
+      }
+      throw new Error(extractErrorMessage(error, 'Failed to unlike post.'));
+    }
+    const { data } = await supabase.from('posts').select('likes_count').eq('id', postId).maybeSingle();
     if (data) {
-      await supabase.from('posts').update({ likes_count: Math.max(0, (data.likes_count || 1) - 1) }).eq('id', postId);
+      await supabase
+        .from('posts')
+        .update({ likes_count: Math.max(0, Number(data.likes_count || 1) - 1) })
+        .eq('id', postId);
     }
   } else {
-    await supabase.from('likes').upsert([{ id: likeId, post_id: postId, user_id: uid }]);
-    const { data } = await supabase.from('posts').select('likes_count').eq('id', postId).single();
+    const { error } = await supabase
+      .from('likes')
+      .upsert([{ id: likeId, post_id: postId, user_id: uid }], { onConflict: 'id' });
+    if (error) {
+      if (isSupabasePermissionOrTableError(error)) {
+        await serverDbFetch(`/api/posts/${encodeURIComponent(postId)}/like`, {
+          method: 'POST',
+          body: JSON.stringify({ liked: false }),
+        });
+        return;
+      }
+      throw new Error(extractErrorMessage(error, 'Failed to like post.'));
+    }
+    const { data } = await supabase.from('posts').select('likes_count').eq('id', postId).maybeSingle();
     if (data) {
-      await supabase.from('posts').update({ likes_count: (data.likes_count || 0) + 1 }).eq('id', postId);
+      await supabase
+        .from('posts')
+        .update({ likes_count: Number(data.likes_count || 0) + 1 })
+        .eq('id', postId);
     }
   }
 }
@@ -563,12 +1120,57 @@ export async function toggleSavePost(
   const postId = typeof postOrId === 'string' ? postOrId : postOrId.id;
   const uid = typeof currentProfileOrUid === 'string' ? currentProfileOrUid : currentProfileOrUid.uid;
   const isSaved = currentlySaved !== undefined ? currentlySaved : typeof postOrId === 'object' ? Boolean(postOrId.saved) : false;
+
+  if (postId.startsWith('srv_')) {
+    await serverDbFetch(`/api/posts/${encodeURIComponent(postId)}/save`, {
+      method: 'POST',
+      body: JSON.stringify({ saved: isSaved }),
+    });
+    return;
+  }
+
   const saveId = `${uid}_${postId}`;
 
   if (isSaved) {
-    await supabase.from('saves').delete().eq('id', saveId);
+    const { error } = await supabase.from('saves').delete().eq('id', saveId);
+    if (error) {
+      if (isSupabasePermissionOrTableError(error)) {
+        await serverDbFetch(`/api/posts/${encodeURIComponent(postId)}/save`, {
+          method: 'POST',
+          body: JSON.stringify({ saved: true }),
+        });
+        return;
+      }
+      throw new Error(extractErrorMessage(error, 'Failed to remove bookmark.'));
+    }
+    const { data } = await supabase.from('posts').select('saves_count').eq('id', postId).maybeSingle();
+    if (data) {
+      await supabase
+        .from('posts')
+        .update({ saves_count: Math.max(0, Number(data.saves_count || 1) - 1) })
+        .eq('id', postId);
+    }
   } else {
-    await supabase.from('saves').upsert([{ id: saveId, post_id: postId, user_id: uid }]);
+    const { error } = await supabase
+      .from('saves')
+      .upsert([{ id: saveId, post_id: postId, user_id: uid }], { onConflict: 'id' });
+    if (error) {
+      if (isSupabasePermissionOrTableError(error)) {
+        await serverDbFetch(`/api/posts/${encodeURIComponent(postId)}/save`, {
+          method: 'POST',
+          body: JSON.stringify({ saved: false }),
+        });
+        return;
+      }
+      throw new Error(extractErrorMessage(error, 'Failed to save bookmark.'));
+    }
+    const { data } = await supabase.from('posts').select('saves_count').eq('id', postId).maybeSingle();
+    if (data) {
+      await supabase
+        .from('posts')
+        .update({ saves_count: Number(data.saves_count || 0) + 1 })
+        .eq('id', postId);
+    }
   }
 }
 
@@ -576,7 +1178,7 @@ export async function votePollOption(
   postOrId: FeedPost | string,
   currentProfileOrUidOrOption: DbProfile | string,
   optionIdArg?: string,
-  _previousOptionId?: string | null
+  previousOptionId?: string | null
 ): Promise<void> {
   const postId = typeof postOrId === 'string' ? postOrId : postOrId.id;
   let uid = '';
@@ -590,8 +1192,68 @@ export async function votePollOption(
     uid = typeof postOrId === 'object' ? postOrId.author?.id || '' : '';
   }
 
+  if (previousOptionId === optionId) return;
+
+  if (postId.startsWith('srv_')) {
+    await serverDbFetch(`/api/posts/${encodeURIComponent(postId)}/vote`, {
+      method: 'POST',
+      body: JSON.stringify({ optionId, previousOptionId }),
+    });
+    return;
+  }
+
   const voteId = `${uid}_${postId}`;
-  await supabase.from('poll_votes').upsert([{ id: voteId, post_id: postId, user_id: uid, option_id: optionId }]);
+  const { error } = await supabase
+    .from('poll_votes')
+    .upsert([{ id: voteId, post_id: postId, user_id: uid, option_id: optionId }], { onConflict: 'id' });
+  if (error) {
+    if (isSupabasePermissionOrTableError(error)) {
+      await serverDbFetch(`/api/posts/${encodeURIComponent(postId)}/vote`, {
+        method: 'POST',
+        body: JSON.stringify({ optionId, previousOptionId }),
+      });
+      return;
+    }
+    throw new Error(extractErrorMessage(error, 'Failed to submit poll vote.'));
+  }
+
+  const { data: postRow } = await supabase
+    .from('posts')
+    .select('poll_options')
+    .eq('id', postId)
+    .maybeSingle();
+
+  const sourceOptions = Array.isArray(postRow?.poll_options)
+    ? (postRow.poll_options as Array<Record<string, any>>)
+    : typeof postOrId === 'object' && Array.isArray(postOrId.pollOptions)
+    ? postOrId.pollOptions
+    : null;
+
+  if (sourceOptions) {
+    const nextOptions = sourceOptions.map((opt) => {
+      const rawOpt = opt as Record<string, any>;
+      const id = String(rawOpt.id || '');
+      const text = String(rawOpt.label ?? rawOpt.text ?? '');
+      let votes = Number(rawOpt.votes ?? 0);
+      if (previousOptionId && id === previousOptionId) {
+        votes = Math.max(0, votes - 1);
+      }
+      if (id === optionId) {
+        votes += 1;
+      }
+      return {
+        id,
+        label: text,
+        text,
+        votes,
+      };
+    });
+
+    await supabase
+      .from('posts')
+      .update({ poll_options: nextOptions })
+      .eq('id', postId);
+  }
 }
 
 export async function addPostComment(
@@ -603,31 +1265,102 @@ export async function addPostComment(
   const text = typeof arg2 === 'string' ? arg2 : typeof arg3 === 'string' ? arg3 : '';
 
   assertNotSpam('comment', text);
-  await supabase.from('comments').insert([{
+
+  if (post.id.startsWith('srv_')) {
+    await serverDbFetch(`/api/posts/${encodeURIComponent(post.id)}/comments`, {
+      method: 'POST',
+      body: JSON.stringify({
+        author_name: profile?.displayName || 'Member',
+        author_handle: profile?.username || 'orbit',
+        author_initials: profile?.initials || 'OM',
+        author_avatar_url: profile?.avatarUrl || null,
+        text: text.trim(),
+      }),
+    });
+    return;
+  }
+
+  const { data: sessionData } = await supabase.auth.getSession();
+  const authorUid = sessionData.session?.user?.id || profile?.uid || '';
+
+  const { error } = await supabase.from('comments').insert([{
     post_id: post.id,
-    author_id: profile?.uid || '',
+    author_id: authorUid,
     author_name: profile?.displayName || 'Member',
     author_handle: profile?.username || 'orbit',
     author_initials: profile?.initials || 'OM',
     author_avatar_url: profile?.avatarUrl || null,
     text: text.trim(),
   }]);
-  const currentCount = post.commentsCount || post.comments?.length || 0;
-  await supabase.from('posts').update({ comments_count: currentCount + 1 }).eq('id', post.id);
+  if (error) {
+    if (isSupabasePermissionOrTableError(error)) {
+      await serverDbFetch(`/api/posts/${encodeURIComponent(post.id)}/comments`, {
+        method: 'POST',
+        body: JSON.stringify({
+          author_name: profile?.displayName || 'Member',
+          author_handle: profile?.username || 'orbit',
+          author_initials: profile?.initials || 'OM',
+          author_avatar_url: profile?.avatarUrl || null,
+          text: text.trim(),
+        }),
+      });
+      return;
+    }
+    throw new Error(extractErrorMessage(error, 'Failed to post comment.'));
+  }
+
+  const { data: postRow } = await supabase
+    .from('posts')
+    .select('comments_count')
+    .eq('id', post.id)
+    .maybeSingle();
+  const baseCount = postRow
+    ? Number(postRow.comments_count || 0)
+    : post.commentsCount || post.comments?.length || 0;
+  await supabase
+    .from('posts')
+    .update({ comments_count: baseCount + 1 })
+    .eq('id', post.id);
 }
 
 export async function incrementPostShare(postId: string): Promise<void> {
-  const { data } = await supabase.from('posts').select('shares_count').eq('id', postId).single();
-  if (data) {
-    await supabase.from('posts').update({ shares_count: (data.shares_count || 0) + 1 }).eq('id', postId);
-  }
+  try {
+    if (postId.startsWith('srv_')) {
+      await serverDbFetch(`/api/posts/${encodeURIComponent(postId)}/share`, { method: 'POST' }).catch(() => {});
+      return;
+    }
+    const { data, error } = await supabase.from('posts').select('shares_count').eq('id', postId).maybeSingle();
+    if (error && isSupabasePermissionOrTableError(error)) {
+      await serverDbFetch(`/api/posts/${encodeURIComponent(postId)}/share`, { method: 'POST' }).catch(() => {});
+      return;
+    }
+    if (data) {
+      await supabase
+        .from('posts')
+        .update({ shares_count: Number(data.shares_count || 0) + 1 })
+        .eq('id', postId);
+    }
+  } catch {}
 }
 
 export async function incrementReelView(reelId: string): Promise<void> {
-  const { data } = await supabase.from('posts').select('views_count').eq('id', reelId).single();
-  if (data) {
-    await supabase.from('posts').update({ views_count: (data.views_count || 0) + 1 }).eq('id', reelId);
-  }
+  try {
+    if (reelId.startsWith('srv_')) {
+      await serverDbFetch(`/api/posts/${encodeURIComponent(reelId)}/view`, { method: 'POST' }).catch(() => {});
+      return;
+    }
+    const { data, error } = await supabase.from('posts').select('views_count').eq('id', reelId).maybeSingle();
+    if (error && isSupabasePermissionOrTableError(error)) {
+      await serverDbFetch(`/api/posts/${encodeURIComponent(reelId)}/view`, { method: 'POST' }).catch(() => {});
+      return;
+    }
+    if (data) {
+      await supabase
+        .from('posts')
+        .update({ views_count: Number(data.views_count || 0) + 1 })
+        .eq('id', reelId);
+    }
+  } catch {}
 }
 
 export async function togglePinPost(
@@ -651,10 +1384,41 @@ export async function togglePinPost(
   }
 
   const newPinned = isPinned ? null : postId;
-  await supabase.from('profiles').update({ pinned_post_id: newPinned }).eq('uid', uid);
+
+  if (postId.startsWith('srv_')) {
+    await serverDbFetch(`/api/posts/${encodeURIComponent(postId)}/pin`, {
+      method: 'POST',
+      body: JSON.stringify({ isPinned }),
+    });
+    if (uid) {
+      await supabase.from('profiles').update({ pinned_post_id: newPinned }).eq('uid', uid).then(() => {}, () => {});
+    }
+    return;
+  }
+
+  const { error: profileErr } = await supabase
+    .from('profiles')
+    .update({ pinned_post_id: newPinned })
+    .eq('uid', uid);
+  if (profileErr) {
+    throw new Error(extractErrorMessage(profileErr, 'Failed to update pinned post.'));
+  }
   await supabase.from('posts').update({ is_pinned: false }).eq('author_id', uid);
   if (newPinned) {
-    await supabase.from('posts').update({ is_pinned: true }).eq('id', newPinned);
+    const { error: pinErr } = await supabase
+      .from('posts')
+      .update({ is_pinned: true })
+      .eq('id', newPinned);
+    if (pinErr) {
+      if (isSupabasePermissionOrTableError(pinErr)) {
+        await serverDbFetch(`/api/posts/${encodeURIComponent(postId)}/pin`, {
+          method: 'POST',
+          body: JSON.stringify({ isPinned }),
+        });
+        return;
+      }
+      throw new Error(extractErrorMessage(pinErr, 'Failed to pin post.'));
+    }
   }
 }
 
@@ -676,23 +1440,31 @@ export async function notifyMentionsInText(
   profilesByIdOrPostId?: Record<string, DbProfile> | string,
   postId?: string
 ): Promise<void> {
-  const { mentions } = extractHashtagsAndMentions(text);
-  const realPostId = typeof profilesByIdOrPostId === 'string' ? profilesByIdOrPostId : postId;
-  for (const m of mentions) {
-    const { data: targetProfile } = await supabase.from('profiles').select('uid').eq('username', m).single();
-    if (targetProfile && targetProfile.uid !== currentProfile.uid) {
-      await supabase.from('notifications').insert([{
-        recipient_id: targetProfile.uid,
-        actor_id: currentProfile.uid,
-        actor_name: currentProfile.displayName,
-        actor_handle: currentProfile.username,
-        actor_initials: currentProfile.initials,
-        type: 'mention',
-        message: `@${currentProfile.username} mentioned you in a post.`,
-        post_id: realPostId || null,
-        read: false,
-      }]);
+  try {
+    const { mentions } = extractHashtagsAndMentions(text);
+    const realPostId = typeof profilesByIdOrPostId === 'string' ? profilesByIdOrPostId : postId;
+    for (const m of mentions) {
+      const { data: targetProfile } = await supabase
+        .from('profiles')
+        .select('uid')
+        .eq('username', m)
+        .maybeSingle();
+      if (targetProfile && targetProfile.uid !== currentProfile.uid) {
+        await supabase.from('notifications').insert([{
+          recipient_id: targetProfile.uid,
+          actor_id: currentProfile.uid,
+          actor_name: currentProfile.displayName,
+          actor_handle: currentProfile.username,
+          actor_initials: currentProfile.initials,
+          type: 'mention',
+          message: `@${currentProfile.username} mentioned you in a post.`,
+          post_id: realPostId || null,
+          read: false,
+        }]);
+      }
     }
+  } catch {
+    // Non-critical notification lookup must never fail publishing
   }
 }
 
@@ -722,8 +1494,8 @@ export async function toggleFollowTopic(
   uidOrProfile: string | DbProfile,
   topicName: TopicName,
   currentlyJoined?: boolean,
-  _currentCount?: number
-): Promise<void> {
+  currentCount = 0
+): Promise<number> {
   const uid = typeof uidOrProfile === 'string' ? uidOrProfile : uidOrProfile.uid;
   const followId = `${uid}_${topicName}`;
 
@@ -732,6 +1504,20 @@ export async function toggleFollowTopic(
   } else {
     await supabase.from('topic_follows').upsert([{ id: followId, user_id: uid, topic_name: topicName }]);
   }
+
+  const nextCount = currentlyJoined
+    ? Math.max(0, currentCount - 1)
+    : currentCount + 1;
+
+  await supabase
+    .from('topics')
+    .update({
+      followers_count: nextCount,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('name', topicName);
+
+  return nextCount;
 }
 
 // ==========================================
@@ -782,27 +1568,33 @@ export async function markConversationRead(
   convOrId: DbConversation | string,
   uidOrIsUserA: string | boolean
 ): Promise<void> {
-  const convId = typeof convOrId === 'string' ? convOrId : convOrId.id;
-  let isUserA = typeof uidOrIsUserA === 'boolean' ? uidOrIsUserA : true;
-  if (typeof convOrId !== 'string' && typeof uidOrIsUserA === 'string') {
-    isUserA = convOrId.participantA === uidOrIsUserA;
-  }
-  const patch = isUserA ? { unread_by_a: 0 } : { unread_by_b: 0 };
-  await supabase.from('conversations').update(patch).eq('id', convId);
+  try {
+    const convId = typeof convOrId === 'string' ? convOrId : convOrId.id;
+    let isUserA = typeof uidOrIsUserA === 'boolean' ? uidOrIsUserA : true;
+    if (typeof convOrId !== 'string' && typeof uidOrIsUserA === 'string') {
+      isUserA = convOrId.participantA === uidOrIsUserA;
+    }
+    const patch = isUserA ? { unread_by_a: 0 } : { unread_by_b: 0 };
+    await supabase.from('conversations').update(patch).eq('id', convId);
+  } catch {}
 }
 
 export async function markNotificationRead(notifId: string): Promise<void> {
-  await supabase.from('notifications').update({ read: true }).eq('id', notifId);
+  try {
+    await supabase.from('notifications').update({ read: true }).eq('id', notifId);
+  } catch {}
 }
 
 export async function markAllNotificationsRead(uidOrIds: string | string[]): Promise<void> {
-  if (Array.isArray(uidOrIds)) {
-    if (uidOrIds.length > 0) {
-      await supabase.from('notifications').update({ read: true }).in('id', uidOrIds);
+  try {
+    if (Array.isArray(uidOrIds)) {
+      if (uidOrIds.length > 0) {
+        await supabase.from('notifications').update({ read: true }).in('id', uidOrIds);
+      }
+    } else {
+      await supabase.from('notifications').update({ read: true }).eq('recipient_id', uidOrIds);
     }
-  } else {
-    await supabase.from('notifications').update({ read: true }).eq('recipient_id', uidOrIds);
-  }
+  } catch {}
 }
 
 // ==========================================
@@ -860,6 +1652,92 @@ export async function saveLearningProgress(
   await supabase.from('profiles').update({ xp: newXp, level: newLevel }).eq('uid', uid);
 }
 
+async function getAiAuthToken(forceRefresh = false): Promise<string> {
+  if (forceRefresh) {
+    const { data } = await supabase.auth.refreshSession().catch(() => ({ data: { session: null } }));
+    if (data?.session?.access_token) {
+      savePersistentSession(
+        data.session.user,
+        data.session.access_token,
+        data.session.refresh_token
+      );
+      return data.session.access_token;
+    }
+  }
+  const { data: sessionData } = await supabase.auth.getSession();
+  const token = sessionData.session?.access_token;
+  if (token) return token;
+
+  const persistent = loadPersistentSession();
+  if (persistent?.token && persistent?.refreshToken) {
+    try {
+      const { data } = await supabase.auth.setSession({
+        access_token: persistent.token,
+        refresh_token: persistent.refreshToken,
+      });
+      if (data?.session?.access_token) {
+        savePersistentSession(
+          data.session.user,
+          data.session.access_token,
+          data.session.refresh_token
+        );
+        return data.session.access_token;
+      }
+    } catch {}
+  }
+
+  const { data: refreshedData } = await supabase.auth.refreshSession().catch(() => ({ data: { session: null } }));
+  if (refreshedData?.session?.access_token) {
+    savePersistentSession(
+      refreshedData.session.user,
+      refreshedData.session.access_token,
+      refreshedData.session.refresh_token
+    );
+    return refreshedData.session.access_token;
+  }
+
+  const fallbackToken = persistent?.token;
+  if (!fallbackToken) {
+    throw new Error('Please sign in to use Orbit AI.');
+  }
+  return fallbackToken;
+}
+
+function createLinkedAbortController(
+  externalSignal?: AbortSignal,
+  timeoutMs = 26_000
+): { controller: AbortController; didTimeout: () => boolean; cleanup: () => void } {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => {
+    controller.abort(externalSignal?.reason);
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  return {
+    controller,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    },
+  };
+}
+
 export async function askOrbitAi(
   arg1:
     | string
@@ -869,6 +1747,8 @@ export async function askOrbitAi(
         prompt: string;
         contextText?: string;
         history?: { role: string; text: string }[];
+        speed?: 'fast' | 'deep';
+        signal?: AbortSignal;
       },
   modeArg?: AiActionMode,
   topicArg?: string
@@ -878,54 +1758,257 @@ export async function askOrbitAi(
   const prompt = typeof arg1 === 'object' ? arg1.prompt : arg1;
   const contextText = typeof arg1 === 'object' ? arg1.contextText : undefined;
   const history = typeof arg1 === 'object' ? arg1.history : undefined;
+  const speed = typeof arg1 === 'object' ? arg1.speed || 'fast' : 'fast';
+  const externalSignal = typeof arg1 === 'object' ? arg1.signal : undefined;
 
-  const { data: sessionData } = await supabase.auth.getSession();
-  const token = sessionData.session?.access_token;
-  if (!token) {
-    throw new Error('Please sign in to use Orbit AI.');
-  }
+  const { controller, didTimeout, cleanup } = createLinkedAbortController(
+    externalSignal,
+    speed === 'deep' ? 70_000 : 48_000
+  );
 
-  let res: Response;
-  try {
-    res = await fetch('/api/ai/assist', {
+  const executeFetch = async (token: string) =>
+    fetch('/api/ai/assist', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ mode, topic, prompt, contextText, history }),
+      body: JSON.stringify({ mode, topic, prompt, contextText, history, speed }),
+      signal: controller.signal,
     });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Network error';
-    throw new Error(`Could not reach Orbit AI service (${msg}).`);
-  }
 
-  const rawText = await res.text().catch(() => '');
-  let parsedBody: { text?: string; quiz?: AiQuizData; error?: string; message?: string } = {};
-  if (rawText) {
+  try {
+    let res: Response;
     try {
-      parsedBody = JSON.parse(rawText);
-    } catch {
-      // Non-JSON error response
+      let token = await getAiAuthToken(false);
+      res = await executeFetch(token);
+      if (res.status === 401) {
+        token = await getAiAuthToken(true);
+        res = await executeFetch(token);
+      }
+    } catch (err) {
+      if (didTimeout()) {
+        throw new Error('Orbit AI took too long to respond. Please try again.');
+      }
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      const msg = err instanceof Error ? err.message : 'Network error';
+      if (msg.includes('Please sign in')) throw err;
+      throw new Error(`Could not reach Orbit AI service (${msg}).`);
     }
+
+    const rawText = await res.text().catch(() => '');
+    let parsedBody: { text?: string; quiz?: AiQuizData; error?: string; message?: string } = {};
+    if (rawText) {
+      try {
+        parsedBody = JSON.parse(rawText);
+      } catch {
+        // Non-JSON error response
+      }
+    }
+
+    if (res.status === 401) {
+      throw new Error('Your session expired. Please sign out and sign back in to use Orbit AI.');
+    }
+
+    if (res.status === 405) {
+      throw new Error(
+        'Orbit AI endpoint returned 405 (Method Not Allowed). Ensure the site is deployed with the /api Netlify Functions backend and GEMINI_API_KEY configured.'
+      );
+    }
+
+    if (!res.ok) {
+      throw new Error(
+        parsedBody.error ||
+          parsedBody.message ||
+          `Orbit AI request failed (${res.status}).`
+      );
+    }
+
+    if (!parsedBody.text && !parsedBody.quiz) {
+      throw new Error('Orbit AI returned an empty response. Please try again.');
+    }
+
+    return {
+      text: parsedBody.text || '',
+      quiz: parsedBody.quiz,
+    };
+  } finally {
+    cleanup();
+  }
+}
+
+export async function askOrbitAiStream(opts: {
+  mode: AiActionMode;
+  topic: string;
+  prompt: string;
+  contextText?: string;
+  history?: { role: string; text: string }[];
+  speed?: 'fast' | 'deep';
+  signal?: AbortSignal;
+  onDelta?: (partialText: string) => void;
+}): Promise<{ text: string; quiz?: AiQuizData }> {
+  const speed = opts.speed || 'fast';
+  if (opts.mode === 'quiz') {
+    return askOrbitAi({ ...opts, speed });
   }
 
-  if (!res.ok) {
-    throw new Error(
-      parsedBody.error ||
-        parsedBody.message ||
-        `Orbit AI request failed (${res.status}).`
-    );
-  }
+  const { controller, didTimeout, cleanup } = createLinkedAbortController(
+    opts.signal,
+    speed === 'deep' ? 70_000 : 48_000
+  );
 
-  if (!parsedBody.text && !parsedBody.quiz) {
-    throw new Error('Orbit AI returned an empty response. Please try again.');
-  }
+  const executeFetch = async (token: string) =>
+    fetch('/api/ai/assist/stream', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        mode: opts.mode,
+        topic: opts.topic,
+        prompt: opts.prompt,
+        contextText: opts.contextText,
+        history: opts.history,
+        speed,
+      }),
+      signal: controller.signal,
+    });
 
-  return {
-    text: parsedBody.text || '',
-    quiz: parsedBody.quiz,
-  };
+  try {
+    let res: Response;
+    try {
+      let token = await getAiAuthToken(false);
+      res = await executeFetch(token);
+      if (res.status === 401) {
+        token = await getAiAuthToken(true);
+        res = await executeFetch(token);
+      }
+    } catch (err) {
+      if (didTimeout()) {
+        throw new Error('Orbit AI took too long to respond. Please try again.');
+      }
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      const msg = err instanceof Error ? err.message : 'Network error';
+      if (msg.includes('Please sign in')) throw err;
+      throw new Error(`Could not reach Orbit AI service (${msg}).`);
+    }
+
+    if (res.status === 401) {
+      throw new Error('Your session expired. Please sign out and sign back in to use Orbit AI.');
+    }
+
+    if (res.status === 405) {
+      throw new Error(
+        'Orbit AI endpoint returned 405 (Method Not Allowed). Ensure the site is deployed with the /api Netlify Functions backend and GEMINI_API_KEY configured.'
+      );
+    }
+
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.ok || !contentType.includes('text/event-stream') || !res.body) {
+      const rawText = await res.text().catch(() => '');
+      let errMsg = `Orbit AI request failed (${res.status}).`;
+      if (rawText) {
+        try {
+          const parsed = JSON.parse(rawText) as { error?: string; message?: string; text?: string; quiz?: AiQuizData };
+          if (res.ok && (parsed.text || parsed.quiz)) {
+            return { text: parsed.text || '', quiz: parsed.quiz };
+          }
+          errMsg = parsed.error || parsed.message || errMsg;
+        } catch {
+          // ignore parse error
+        }
+      }
+      throw new Error(errMsg);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let accumulated = '';
+    let finalResult: { text: string; quiz?: AiQuizData } | null = null;
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        for (const line of lines) {
+          const trimmedLine = line.trim();
+          if (!trimmedLine.startsWith('data:')) continue;
+          const jsonStr = trimmedLine.slice(5).trim();
+          if (!jsonStr) continue;
+
+          let evt: { delta?: string; done?: boolean; text?: string; quiz?: AiQuizData; error?: string };
+          try {
+            evt = JSON.parse(jsonStr);
+          } catch {
+            continue;
+          }
+
+          if (evt.error) {
+            throw new Error(evt.error);
+          }
+          if (evt.delta) {
+            accumulated += evt.delta;
+            opts.onDelta?.(accumulated);
+          }
+          if (evt.done) {
+            finalResult = {
+              text: (evt.text || accumulated).trim(),
+              quiz: evt.quiz,
+            };
+          }
+        }
+      }
+    } catch (err) {
+      if (didTimeout()) {
+        if (accumulated.trim().length > 0) {
+          return { text: accumulated.trim() };
+        }
+        throw new Error('Orbit AI took too long to respond. Please try again.');
+      }
+      throw err;
+    } finally {
+      reader.releaseLock();
+    }
+
+    if (finalResult && (finalResult.text || finalResult.quiz)) {
+      return finalResult;
+    }
+
+    const trimmedAcc = accumulated.trim();
+    if (!trimmedAcc) {
+      return askOrbitAi({ ...opts, speed });
+    }
+    return { text: trimmedAcc };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    const msg = err instanceof Error ? err.message : '';
+    const isAuthOrQuotaError =
+      msg.includes('Please sign in') ||
+      msg.includes('session expired') ||
+      msg.includes('Invalid or expired session') ||
+      msg.includes('Authentication required') ||
+      msg.includes('Too many Orbit AI requests') ||
+      msg.includes('GEMINI_API_KEY') ||
+      msg.includes('405') ||
+      msg.includes('Method Not Allowed') ||
+      msg.includes('401') ||
+      msg.includes('429');
+    if (!didTimeout() && !isAuthOrQuotaError && !opts.signal?.aborted) {
+      return askOrbitAi({ ...opts, speed });
+    }
+    throw err;
+  } finally {
+    cleanup();
+  }
 }
 
 export async function saveAiChatMessage(
@@ -968,11 +2051,22 @@ export async function saveAiChatMessage(
           quiz_data: quizDataArg || null,
         };
 
-  const { data } = await supabase
-    .from('ai_chats')
-    .insert([payload])
-    .select('*')
-    .maybeSingle();
+  let data: Record<string, any> | null = null;
+  try {
+    const res = await Promise.race([
+      supabase
+        .from('ai_chats')
+        .insert([payload])
+        .select('*')
+        .maybeSingle(),
+      new Promise<{ data: null }>((resolve) =>
+        setTimeout(() => resolve({ data: null }), 5000)
+      ),
+    ]);
+    data = (res as { data: Record<string, any> | null }).data;
+  } catch {
+    data = null;
+  }
 
   return {
     id: data?.id ? String(data.id) : `local-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -1102,7 +2196,11 @@ export async function updateNotificationPrefs(uid: string, prefs: NotificationPr
 }
 
 export async function trackAnalyticsEvent(uid: string, eventName: AnalyticsEventName, meta?: string): Promise<void> {
-  await supabase.from('analytics_events').insert([{ user_id: uid, event_name: eventName, meta: meta || null }]);
+  try {
+    await supabase.from('analytics_events').insert([{ user_id: uid, event_name: eventName, meta: meta || null }]);
+  } catch {
+    // Non-critical telemetry
+  }
 }
 
 export function buildTelecelWhatsAppUrl(
@@ -1286,9 +2384,13 @@ export async function fetchOwnerZipLogs(): Promise<ZipAuditLogEntry[]> {
 }
 
 export async function exportUserDataJson(uid: string, _username?: string): Promise<string> {
-  const { data: profile } = await supabase.from('profiles').select('*').eq('uid', uid).single();
-  const { data: posts } = await supabase.from('posts').select('*').eq('author_id', uid);
-  return JSON.stringify({ profile, posts, exportedAt: new Date().toISOString() }, null, 2);
+  const { data: profile } = await supabase.from('profiles').select('*').eq('uid', uid).maybeSingle();
+  const [{ data: posts }, serverPosts] = await Promise.all([
+    supabase.from('posts').select('*').eq('author_id', uid),
+    fetchServerPosts({ authorId: uid, limit: 100 }),
+  ]);
+  const allPosts = [...(posts || []), ...serverPosts];
+  return JSON.stringify({ profile, posts: allPosts, exportedAt: new Date().toISOString() }, null, 2);
 }
 
 export async function deleteUserAccountCompletely(uid: string): Promise<void> {
@@ -1457,89 +2559,309 @@ export function profileToAuthor(
   };
 }
 
+async function compressImageForUpload(
+  file: File,
+  maxDim = 1440
+): Promise<{ blob: Blob; contentType: string; dataUrl: string }> {
+  const readAsDataUrl = (b: Blob) =>
+    new Promise<string>((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result || ''));
+      r.onerror = () => reject(new Error('Could not read image.'));
+      r.readAsDataURL(b);
+    });
+
+  const skipCompressThreshold = maxDim <= 600 ? 80_000 : 300_000;
+  if (file.type === 'image/gif' || (file.size <= skipCompressThreshold && file.type.startsWith('image/'))) {
+    const dataUrl = await readAsDataUrl(file);
+    return { blob: file, contentType: file.type || 'image/jpeg', dataUrl };
+  }
+
+  try {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Invalid image'));
+        el.src = objectUrl;
+      });
+      const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || maxDim, img.naturalHeight || maxDim));
+      const w = Math.max(1, Math.round((img.naturalWidth || maxDim) * scale));
+      const h = Math.max(1, Math.round((img.naturalHeight || maxDim) * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(img, 0, 0, w, h);
+        const compressed = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.85)
+        );
+        if (compressed && compressed.size > 0) {
+          const dataUrl = await readAsDataUrl(compressed);
+          return { blob: compressed, contentType: 'image/jpeg', dataUrl };
+        }
+      }
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  } catch {
+    // Fallback to raw image
+  }
+
+  const dataUrl = await readAsDataUrl(file);
+  return { blob: file, contentType: file.type || 'image/jpeg', dataUrl };
+}
+
+const resolvedMediaCache = new Map<string, string>();
+
+async function saveMediaToSupabaseTable(
+  uid: string,
+  dataUrl: string
+): Promise<string | null> {
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const ownerUid = sessionData.session?.user?.id || uid;
+    const payload: Record<string, unknown> = {
+      owner_id: ownerUid,
+      data_url: dataUrl,
+    };
+
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const { data: mediaDoc, error } = await supabase
+        .from('media')
+        .insert([payload])
+        .select('id')
+        .maybeSingle();
+
+      if (!error) {
+        const id = mediaDoc?.id ? String(mediaDoc.id) : payload.id ? String(payload.id) : '';
+        if (id) {
+          const mediaRef = `media://${id}`;
+          resolvedMediaCache.set(mediaRef, dataUrl);
+          return mediaRef;
+        }
+        return null;
+      }
+
+      const code = typeof (error as any).code === 'string' ? (error as any).code : '';
+      const msg = extractErrorMessage(error, '');
+      if (!payload.id && (code === '23502' || /null value in column "id"/i.test(msg))) {
+        payload.id =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `media_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        continue;
+      }
+      break;
+    }
+  } catch {
+    // Ignore missing/restricted media table
+  }
+  return null;
+}
+
 export async function uploadImageAsset(
   file: File,
   uid: string,
   folder: 'avatars' | 'posts'
 ): Promise<string> {
-  const reader = new FileReader();
-  return new Promise((resolve, reject) => {
-    reader.onload = async () => {
-      const dataUrl = String(reader.result);
-      try {
-        const safeName = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}.jpg`;
-        const path = `zynq_${folder}/${uid}/${safeName}`;
-        const res = await fetch(dataUrl);
-        const blob = await res.blob();
-        
-        const { error } = await supabase.storage.from('zynq_storage').upload(path, blob, {
-          contentType: 'image/jpeg',
-          upsert: true,
-        });
-        if (error) {
-          const { data: mediaDoc } = await supabase.from('media').insert([{
-            owner_id: uid,
-            data_url: dataUrl,
-          }]).select().single();
-          if (mediaDoc) {
-            resolve(`media://${mediaDoc.id}`);
-            return;
-          }
-          resolve(dataUrl);
-          return;
-        }
+  const maxDim = folder === 'avatars' ? 512 : 1440;
+  const { blob, contentType, dataUrl } = await compressImageForUpload(file, maxDim);
+  const ext = contentType === 'image/png' ? 'png' : contentType === 'image/webp' ? 'webp' : contentType === 'image/gif' ? 'gif' : 'jpg';
+  const safeName = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+  const path = `zynq_${folder}/${uid}/${safeName}`;
 
-        const { data } = supabase.storage.from('zynq_storage').getPublicUrl(path);
-        resolve(data.publicUrl);
-      } catch (err) {
-        resolve(dataUrl);
+  for (const bucket of ['zynq_storage', 'media']) {
+    try {
+      const { error } = await supabase.storage.from(bucket).upload(path, blob, {
+        contentType,
+        upsert: true,
+      });
+      if (!error) {
+        const { data } = supabase.storage.from(bucket).getPublicUrl(path);
+        if (data?.publicUrl) {
+          // Verify publicUrl is actually readable in the browser (private buckets fail public GET)
+          const probe = await fetch(data.publicUrl, { method: 'HEAD' }).catch(() => null);
+          if (probe && probe.ok) {
+            return data.publicUrl;
+          }
+        }
       }
-    };
-    reader.onerror = () => reject(new Error('Could not read image.'));
-    reader.readAsDataURL(file);
-  });
+    } catch {
+      // Try next storage bucket
+    }
+  }
+
+  // Persist durably in Supabase `media` table when compressed payload fits safely
+  if (blob.size <= 4_000_000) {
+    const mediaRef = await saveMediaToSupabaseTable(uid, dataUrl);
+    if (mediaRef) return mediaRef;
+  }
+
+  // Persist durably in server SQLite media_blobs (survives Supabase table restrictions)
+  try {
+    const token = await getAiAuthToken(false).catch(() => null);
+    if (token) {
+      const dbRes = await fetch('/api/media/db', {
+        method: 'POST',
+        headers: {
+          'Content-Type': contentType,
+          Authorization: `Bearer ${token}`,
+        },
+        body: blob,
+      });
+      if (dbRes.ok) {
+        const uploaded = (await dbRes.json()) as { url?: string };
+        if (uploaded.url) return uploaded.url;
+      }
+
+      const uploadRes = await fetch('/api/media/upload', {
+        method: 'POST',
+        headers: {
+          'Content-Type': contentType,
+          Authorization: `Bearer ${token}`,
+        },
+        body: blob,
+      });
+      if (uploadRes.ok) {
+        const uploaded = (await uploadRes.json()) as { url?: string };
+        if (uploaded.url) return uploaded.url;
+      }
+    }
+  } catch {
+    // Fall through to inline dataUrl
+  }
+
+  return dataUrl;
 }
 
 export async function uploadReelMedia(
   file: File,
   uid: string
 ): Promise<{ url: string; storageProvider: string }> {
-  const reader = new FileReader();
-  return new Promise((resolve, reject) => {
-    reader.onload = async () => {
-      const dataUrl = String(reader.result);
-      try {
-        const safeName = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}.mp4`;
-        const path = `zynq_reels/${uid}/${safeName}`;
-        const res = await fetch(dataUrl);
-        const blob = await res.blob();
+  const contentType = file.type || 'video/mp4';
+  const ext = contentType.includes('webm') ? 'webm' : contentType.includes('quicktime') ? 'mov' : 'mp4';
+  const safeName = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+  const path = `zynq_reels/${uid}/${safeName}`;
 
-        const { error } = await supabase.storage.from('zynq_storage').upload(path, blob, {
-          contentType: file.type || 'video/mp4',
-          upsert: true,
-        });
-        if (error) {
-          resolve({ url: dataUrl, storageProvider: 'data-url-fallback' });
-          return;
+  for (const bucket of ['zynq_storage', 'reels']) {
+    try {
+      const { error } = await supabase.storage.from(bucket).upload(path, file, {
+        contentType,
+        upsert: true,
+      });
+      if (!error) {
+        const { data } = supabase.storage.from(bucket).getPublicUrl(path);
+        if (data?.publicUrl) {
+          return { url: data.publicUrl, storageProvider: 'supabase-storage' };
         }
-
-        const { data } = supabase.storage.from('zynq_storage').getPublicUrl(path);
-        resolve({ url: data.publicUrl, storageProvider: 'supabase-storage' });
-      } catch (err) {
-        resolve({ url: dataUrl, storageProvider: 'data-url-fallback' });
       }
-    };
-    reader.onerror = () => reject(new Error('Could not read video file.'));
-    reader.readAsDataURL(file);
-  });
+    } catch {
+      // Try next storage option
+    }
+  }
+
+  const readFileAsDataUrl = () =>
+    new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Could not read video file.'));
+      reader.readAsDataURL(file);
+    });
+
+  // Persist smaller clips (<= 3.5MB) durably in Supabase `media` table
+  if (file.size <= 3_500_000) {
+    try {
+      const dataUrl = await readFileAsDataUrl();
+      const mediaRef = await saveMediaToSupabaseTable(uid, dataUrl);
+      if (mediaRef) {
+        return { url: mediaRef, storageProvider: 'supabase-db' };
+      }
+    } catch {
+      // Fall through to server upload
+    }
+  }
+
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const token = sessionData.session?.access_token;
+    if (token) {
+      // Persist durably in server SQLite media_blobs (supports streaming HTTP Range)
+      if (file.size <= 35_000_000) {
+        const dbRes = await fetch('/api/media/db', {
+          method: 'POST',
+          headers: {
+            'Content-Type': contentType,
+            Authorization: `Bearer ${token}`,
+          },
+          body: file,
+        });
+        if (dbRes.ok) {
+          const uploaded = (await dbRes.json()) as { url?: string; storageProvider?: string };
+          if (uploaded.url) {
+            return {
+              url: uploaded.url,
+              storageProvider: uploaded.storageProvider || 'server-db',
+            };
+          }
+        }
+      }
+
+      const res = await fetch('/api/reels/upload', {
+        method: 'POST',
+        headers: {
+          'Content-Type': contentType,
+          Authorization: `Bearer ${token}`,
+        },
+        body: file,
+      });
+      if (res.ok) {
+        const uploaded = (await res.json()) as { url?: string; storageProvider?: string };
+        if (uploaded.url) {
+          return {
+            url: uploaded.url,
+            storageProvider: uploaded.storageProvider || 'server-storage',
+          };
+        }
+      } else {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        if (file.size > 1_500_000) {
+          throw new Error(errBody.error || `Reel video upload failed (${res.status}).`);
+        }
+      }
+    }
+  } catch (err) {
+    if (file.size > 1_500_000) {
+      throw err instanceof Error ? err : new Error('Reel video upload failed.');
+    }
+  }
+
+  if (file.size > 1_500_000) {
+    throw new Error('Reel video is too large to embed directly. Check storage connection or try a smaller clip (under 35MB).');
+  }
+
+  const dataUrl = await readFileAsDataUrl();
+  return { url: dataUrl, storageProvider: 'data-url-fallback' };
 }
 
 export async function resolveMediaUrl(url?: string): Promise<string | undefined> {
   if (!url) return undefined;
   if (!url.startsWith('media://')) return url;
+  const cached = resolvedMediaCache.get(url);
+  if (cached) return cached;
   const mediaId = url.slice('media://'.length);
-  const { data } = await supabase.from('media').select('data_url').eq('id', mediaId).single();
-  return data?.data_url || undefined;
+  const { data } = await supabase
+    .from('media')
+    .select('data_url')
+    .eq('id', mediaId)
+    .maybeSingle();
+  if (data?.data_url) {
+    resolvedMediaCache.set(url, data.data_url);
+    return data.data_url;
+  }
+  return undefined;
 }
 
 export async function generateVideoThumbnailAndDuration(
@@ -1606,4 +2928,38 @@ export async function generateVideoThumbnailAndDuration(
     };
     video.src = objectUrl;
   });
+}
+
+export async function sendPhoneOtp(phone: string): Promise<string> {
+  const token = await getAiAuthToken(false);
+  const res = await fetch('/api/phone/send-otp', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ phone }),
+  });
+  if (!res.ok) {
+    const errJson = await res.json().catch(() => ({}));
+    throw new Error((errJson as any).error || 'Failed to send SMS verification code.');
+  }
+  const data = (await res.json()) as { testCode?: string };
+  return data.testCode || '';
+}
+
+export async function verifyPhoneOtp(phone: string, code: string): Promise<void> {
+  const token = await getAiAuthToken(false);
+  const res = await fetch('/api/phone/verify-otp', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ phone, code }),
+  });
+  if (!res.ok) {
+    const errJson = await res.json().catch(() => ({}));
+    throw new Error((errJson as any).error || 'Invalid or expired verification code.');
+  }
 }

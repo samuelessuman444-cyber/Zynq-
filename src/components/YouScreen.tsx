@@ -145,6 +145,7 @@ export const YouScreen: React.FC<YouScreenProps> = ({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
   const [exportingData, setExportingData] = useState(false);
 
   const [draftName, setDraftName] = useState(profile.name);
@@ -233,11 +234,15 @@ export const YouScreen: React.FC<YouScreenProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
     setUploadingAvatar(true);
+    setProfileError(null);
     try {
       const url = await uploadImageAsset(file, userId, 'avatars');
       setDraftAvatarUrl(url);
+    } catch (err) {
+      setProfileError(err instanceof Error ? err.message : 'Failed to upload profile photo.');
     } finally {
       setUploadingAvatar(false);
+      e.target.value = '';
     }
   };
 
@@ -315,6 +320,7 @@ export const YouScreen: React.FC<YouScreenProps> = ({
             <button
               type="button"
               onClick={() => {
+                setProfileError(null);
                 setDraftName(profile.name);
                 setDraftHandle(profile.handle);
                 setDraftBio(profile.bio);
@@ -634,21 +640,35 @@ export const YouScreen: React.FC<YouScreenProps> = ({
                   avatarUrl={draftAvatarUrl || undefined}
                   size="lg"
                 />
-                <label className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0A0A0A] border border-[#262626] text-[13px] sm:text-[12px] text-[#F5F2EA] hover:border-[#D6C7B2] cursor-pointer">
-                  {uploadingAvatar ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Upload className="w-3.5 h-3.5" />
+                <div className="flex items-center gap-2 flex-wrap">
+                  <label className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0A0A0A] border border-[#262626] text-[13px] sm:text-[12px] text-[#F5F2EA] hover:border-[#D6C7B2] cursor-pointer">
+                    {uploadingAvatar ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#FF6B35]" />
+                    ) : (
+                      <Upload className="w-3.5 h-3.5" />
+                    )}
+                    <span>{uploadingAvatar ? 'Uploading…' : 'Change photo'}</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={handleAvatarUpload}
+                      className="hidden"
+                    />
+                  </label>
+                  {draftAvatarUrl && !uploadingAvatar && (
+                    <button
+                      type="button"
+                      onClick={() => setDraftAvatarUrl('')}
+                      className="min-h-[44px] px-3 py-2 rounded-lg bg-[#0A0A0A] border border-[#262626] text-[12px] text-[#A8A29E] hover:text-[#F5F2EA]"
+                    >
+                      Remove
+                    </button>
                   )}
-                  <span>{uploadingAvatar ? 'Uploading…' : 'Change photo'}</span>
-                  <input
-                    type="file"
-                    accept="image/*"
-                    onChange={handleAvatarUpload}
-                    className="hidden"
-                  />
-                </label>
+                </div>
               </div>
+              {profileError && (
+                <p className="text-[12px] text-[#B45349] break-words">{profileError}</p>
+              )}
 
               <div>
                 <label className="block text-[12px] text-[#A8A29E] mb-1">Name</label>
@@ -762,6 +782,7 @@ export const YouScreen: React.FC<YouScreenProps> = ({
                 disabled={savingProfile || uploadingAvatar}
                 onClick={async () => {
                   setSavingProfile(true);
+                  setProfileError(null);
                   try {
                     await onUpdateProfile({
                       name: draftName.trim() || profile.name,
@@ -772,6 +793,10 @@ export const YouScreen: React.FC<YouScreenProps> = ({
                       studyTopics: draftStudyTopics,
                     });
                     setEditing(false);
+                  } catch (err) {
+                    setProfileError(
+                      err instanceof Error ? err.message : 'Could not update profile.'
+                    );
                   } finally {
                     setSavingProfile(false);
                   }

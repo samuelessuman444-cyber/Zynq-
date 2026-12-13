@@ -221,7 +221,10 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
                 {currentOrbit.summary}
               </p>
               <div className="mt-2 flex items-center gap-2 flex-wrap text-[12px] text-[#A8A29E] tabular-nums">
-                <span>{currentOrbit.followers} members</span>
+                <span>
+                  {currentOrbit.followers}{' '}
+                  {currentOrbit.followersCount === 1 ? 'member' : 'members'}
+                </span>
                 <span aria-hidden="true">·</span>
                 <span>{currentOrbit.activeToday}</span>
               </div>
@@ -274,7 +277,7 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
                         {orbit.summary}
                       </div>
                       <div className="text-[11.5px] text-[#8A8580] mt-0.5 tabular-nums">
-                        {orbit.followers} members
+                        {orbit.followers} {orbit.followersCount === 1 ? 'member' : 'members'}
                       </div>
                     </button>
 

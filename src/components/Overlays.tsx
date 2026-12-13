@@ -1,7 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { supabase } from '../supabase';
 import { Check, Flag, HelpCircle, Loader2, Sparkles, X } from 'lucide-react';
-import { formatRelativeTime } from '../services/zynqDb';
+import {
+  fetchServerComments,
+  formatRelativeTime,
+  isSupabasePermissionOrTableError,
+} from '../services/zynqDb';
 import {
   AiActionMode,
   CommentItem,
@@ -37,6 +41,7 @@ export const CommentsModal: React.FC<CommentsModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
 
   const postId = post?.id ?? null;
   const isSample = Boolean(post?.isFallbackSample);
@@ -49,28 +54,40 @@ export const CommentsModal: React.FC<CommentsModalProps> = ({
     }
     let isMounted = true;
     const loadComments = async () => {
-      setLoading(true);
+      if (comments.length === 0) setLoading(true);
       try {
-        const { data, error } = await supabase
-          .from('comments')
-          .select('*')
-          .eq('post_id', postId)
-          .order('created_at', { ascending: true })
-          .limit(100);
-        if (error) throw error;
+        let list: CommentItem[] = [];
+        if (postId.startsWith('srv_')) {
+          list = await fetchServerComments(postId);
+        } else {
+          const { data, error } = await supabase
+            .from('comments')
+            .select('*')
+            .eq('post_id', postId)
+            .order('created_at', { ascending: true })
+            .limit(100);
+          if (error) {
+            if (isSupabasePermissionOrTableError(error)) {
+              list = await fetchServerComments(postId);
+            } else {
+              throw error;
+            }
+          } else {
+            list = (data || []).map((c: any) => ({
+              id: c.id,
+              authorId: c.author_id,
+              authorName: c.author_name || 'Member',
+              authorHandle: c.author_handle || 'orbit',
+              authorInitials: c.author_initials || 'OM',
+              text: c.text || '',
+              timeAgo: formatRelativeTime(c.created_at),
+              likes: 0,
+            }));
+          }
+        }
         if (!isMounted) return;
-        const list: CommentItem[] = (data || []).map((c: any) => ({
-          id: c.id,
-          authorId: c.author_id,
-          authorName: c.author_name || 'Member',
-          authorHandle: c.author_handle || 'orbit',
-          authorInitials: c.author_initials || 'OM',
-          text: c.text || '',
-          timeAgo: formatRelativeTime(c.created_at),
-          likes: 0,
-        }));
         setComments(list);
-      } catch (err) {
+      } catch {
         if (isMounted) setError('Could not load comments.');
       } finally {
         if (isMounted) setLoading(false);
@@ -89,7 +106,7 @@ export const CommentsModal: React.FC<CommentsModalProps> = ({
       isMounted = false;
       supabase.removeChannel(channel);
     };
-  }, [postId, isSample]);
+  }, [postId, isSample, reloadTick]);
 
   if (!post) return null;
 
@@ -101,6 +118,7 @@ export const CommentsModal: React.FC<CommentsModalProps> = ({
     try {
       await onAddComment(post.id, reply.trim());
       setReply('');
+      setReloadTick((t) => t + 1);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not post comment.');
     } finally {

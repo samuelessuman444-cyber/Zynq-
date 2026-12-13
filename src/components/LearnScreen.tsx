@@ -262,10 +262,16 @@ export const LearnScreen: React.FC<LearnScreenProps> = ({
         quizTopicFilter === 'All'
           ? ALL_STUDY_TOPICS[Math.floor(Math.random() * ALL_STUDY_TOPICS.length)]
           : quizTopicFilter;
+      const preferredSpeed =
+        typeof window !== 'undefined' &&
+        window.localStorage.getItem('zynq_ai_speed_mode') === 'deep'
+          ? 'deep'
+          : 'fast';
       const res = await askOrbitAi({
         mode: 'quiz',
         topic: targetTopic,
         prompt: `Create a fresh multiple-choice quiz question on ${targetTopic}.`,
+        speed: preferredSpeed,
       });
       if (!res.quiz) {
         throw new Error('Could not generate a structured quiz question. Please try again.');

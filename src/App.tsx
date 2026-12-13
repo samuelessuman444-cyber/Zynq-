@@ -37,6 +37,8 @@ import { ProfileSetupModal } from './components/ProfileSetupModal';
 import { PulseScreen } from './components/PulseScreen';
 import { ReelsViewerModal } from './components/ReelsViewerModal';
 import { ReportModal } from './components/SafetyModals';
+import { ShareSheetModal, ShareTarget } from './components/ShareSheetModal';
+import { PhoneVerificationModal } from './components/PhoneVerificationModal';
 import { UserProfileModal } from './components/UserProfileModal';
 import { YouScreen } from './components/YouScreen';
 import { EXPANDED_LESSON_COURSES } from './data/learnCatalog';
@@ -64,12 +66,15 @@ import {
   OWNER_EMAIL,
   addPostComment,
   blockUser,
+  clearPersistentSession,
   createPost,
   deleteOwnPost,
   deletePostDraft,
   ensureTopicsExist,
   ensureUserAccount,
   exportUserDataJson,
+  fetchServerPostInteractions,
+  fetchServerPosts,
   formatClockTime,
   formatRelativeTime,
   getDeepLinkUrl,
@@ -77,6 +82,7 @@ import {
   incrementPostShare,
   incrementReelView,
   isEffectivePremiumActive,
+  loadPersistentSession,
   logoutUser,
   mapDbProfile,
   markAllNotificationsRead,
@@ -85,6 +91,7 @@ import {
   notifyMentionsInText,
   profileToAuthor,
   saveLearningProgress,
+  savePersistentSession,
   savePostDraft,
   sendChatMessage,
   startOrOpenConversation,
@@ -100,6 +107,7 @@ import {
   updateOwnProfile,
   updatePresence,
   updateSafetyPreferences,
+  updateUserPassword,
   votePollOption,
 } from './services/zynqDb';
 import {
@@ -137,18 +145,57 @@ function formatCompactCount(n: number): string {
   return String(n);
 }
 
+function mapDbPostRow(p: Record<string, any>): RawPostDoc {
+  return {
+    id: String(p.id),
+    data: {
+      ...p,
+      authorId: p.author_id,
+      authorName: p.author_name,
+      authorHandle: p.author_handle,
+      authorInitials: p.author_initials,
+      authorAvatarUrl: p.author_avatar_url,
+      verifiedRole: p.verified_role,
+      imageUrl: p.image_url,
+      imageAspect: p.image_aspect,
+      videoUrl: p.video_url,
+      videoDuration: p.video_duration,
+      videoPosterUrl: p.video_poster_url,
+      videoVisualMode: p.video_visual_mode,
+      isReel: p.is_reel,
+      pollQuestion: p.poll_question,
+      pollOptions: p.poll_options,
+      pollVotes: p.poll_votes,
+      questionPrompt: p.question_prompt,
+      likesCount: p.likes_count,
+      commentsCount: p.comments_count,
+      savesCount: p.saves_count,
+      sharesCount: p.shares_count,
+      viewsCount: p.views_count,
+      isPinned: p.is_pinned,
+      createdAt: p.created_at,
+    },
+  };
+}
+
 export default function App() {
-  // Authentication & Onboarding state
-  const [authReady, setAuthReady] = useState(false);
-  const [supabaseUser, setSupabaseUser] = useState<User | null>(null);
+  // Authentication & Onboarding state (restored synchronously from persistent cache if available)
+  const initialCachedSession = useRef(loadPersistentSession()).current;
+  const [authReady, setAuthReady] = useState(() => Boolean(initialCachedSession?.user?.id));
+  const [supabaseUser, setSupabaseUser] = useState<User | null>(
+    () => (initialCachedSession?.user as any) || null
+  );
   const [userAccount, setUserAccount] = useState<DbUserAccount | null>(null);
   const [accountLoaded, setAccountLoaded] = useState(false);
+  const bootstrapUserSessionRef = useRef<((u: any) => Promise<void>) | null>(null);
 
   // Real-time Firestore state
   const [profilesById, setProfilesById] = useState<Record<string, DbProfile>>({});
   const [profileLoaded, setProfileLoaded] = useState(false);
   const [rawPosts, setRawPosts] = useState<RawPostDoc[]>([]);
   const [loadingPosts, setLoadingPosts] = useState(true);
+  const [hasMorePosts, setHasMorePosts] = useState(false);
+  const [loadingMorePosts, setLoadingMorePosts] = useState(false);
   const [likedIds, setLikedIds] = useState<Set<string>>(new Set());
   const [savedIds, setSavedIds] = useState<Set<string>>(new Set());
   const [pollVotesByPost, setPollVotesByPost] = useState<Record<string, string>>({});
@@ -174,6 +221,7 @@ export default function App() {
 
   // Navigation & UI state
   const [screen, setScreen] = useState<ScreenView>('pulse');
+  const [phoneVerificationOpen, setPhoneVerificationOpen] = useState(false);
   const [feedMode, setFeedMode] = useState<'smart' | 'latest'>('smart');
   const [pulseTopic, setPulseTopic] = useState<TopicName | 'All'>('All');
   const [discoverTopicPage, setDiscoverTopicPage] = useState<TopicName | null>(null);
@@ -193,6 +241,12 @@ export default function App() {
   const [premiumOpen, setPremiumOpen] = useState(false);
   const [legalDoc, setLegalDoc] = useState<LegalDocKind>(null);
   const [deleteAccountOpen, setDeleteAccountOpen] = useState(false);
+  const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
+  const [passwordRecoveryOpen, setPasswordRecoveryOpen] = useState(false);
+  const [recoveryPassword, setRecoveryPassword] = useState('');
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
 
   const [pendingReferral, setPendingReferral] = useState<string>(() => {
     const refParam = new URLSearchParams(window.location.search).get('ref');
@@ -251,40 +305,50 @@ export default function App() {
     }, 2400);
   };
 
-  // 1. Auth State Listener (Supabase) - single deduplicated fast path
+  // 1. Auth State Listener (Supabase) - single deduplicated fast path with persistent local auto-login
   useEffect(() => {
     let isMounted = true;
 
-    const bootstrapUserSession = async (user: User | null) => {
+    const bootstrapUserSession = async (user: User | { id: string; email?: string; user_metadata?: Record<string, any> } | null) => {
       if (!isMounted) return;
       if (!user) {
-        activeAuthUidRef.current = null;
-        setSupabaseUser(null);
-        setAuthReady(true);
-        setUserAccount(null);
-        setAccountLoaded(true);
-        setProfileLoaded(true);
-        setProfilesById({});
-        setRawPosts([]);
-        setConversations([]);
-        setMessagesList([]);
-        setRawNotifications([]);
-        setLearningProgress(null);
-        setRawAiChats([]);
-        setDrafts([]);
-        setBlockedIds(new Set());
-        setMutedTopics(new Set());
-        setFeaturedItems([]);
-        setUserPremiumRequests([]);
-        return;
+        // If no user provided, check if persistent local session exists
+        const persistent = loadPersistentSession();
+        if (persistent?.user?.id) {
+          user = persistent.user as any;
+        } else {
+          activeAuthUidRef.current = null;
+          setSupabaseUser(null);
+          setAuthReady(true);
+          setUserAccount(null);
+          setAccountLoaded(true);
+          setProfileLoaded(true);
+          setProfilesById({});
+          setRawPosts([]);
+          setHasMorePosts(false);
+          setLoadingMorePosts(false);
+          setConversations([]);
+          setMessagesList([]);
+          setRawNotifications([]);
+          setLearningProgress(null);
+          setRawAiChats([]);
+          setDrafts([]);
+          setBlockedIds(new Set());
+          setMutedTopics(new Set());
+          setFeaturedItems([]);
+          setUserPremiumRequests([]);
+          return;
+        }
       }
+
+      if (!user) return;
 
       const alreadySameUser = activeAuthUidRef.current === user.id;
       activeAuthUidRef.current = user.id;
-      setSupabaseUser(user);
+      setSupabaseUser(user as any);
       setAuthReady(true);
 
-      if (alreadySameUser) {
+      if (alreadySameUser && userAccount) {
         return;
       }
 
@@ -293,7 +357,7 @@ export default function App() {
       setProfileLoaded(false);
 
       try {
-        const acct = await ensureUserAccount(user);
+        const acct = await ensureUserAccount(user as any);
         if (!isMounted) return;
         setUserAccount(acct);
         if (acct.profile) {
@@ -312,18 +376,195 @@ export default function App() {
       }
     };
 
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      void bootstrapUserSession(session?.user ?? null);
-    });
+    bootstrapUserSessionRef.current = bootstrapUserSession;
+
+    // Fast-path: immediately bootstrap persistent session if stored locally
+    const cached = loadPersistentSession();
+    if (cached?.user?.id) {
+      void bootstrapUserSession(cached.user as any);
+    }
+
+    const initAuthSession = async () => {
+      try {
+        try {
+          // 1. Handle PKCE code or error from Supabase OAuth redirect
+          const searchParams = new URLSearchParams(window.location.search);
+          const queryError =
+            searchParams.get('error_description') || searchParams.get('error');
+          if (queryError) {
+            setAuthError(queryError);
+            window.history.replaceState({}, document.title, window.location.pathname);
+          }
+
+          const code = searchParams.get('code');
+          const isRecoveryQuery = searchParams.get('type') === 'recovery';
+          if (code) {
+            const { data, error } = await supabase.auth.exchangeCodeForSession(code);
+            if (!error && data?.session) {
+              savePersistentSession(
+                data.session.user,
+                data.session.access_token,
+                data.session.refresh_token
+              );
+              if (isRecoveryQuery) {
+                setPasswordRecoveryOpen(true);
+              }
+              window.history.replaceState({}, document.title, window.location.pathname);
+              void bootstrapUserSession(data.session.user);
+              return;
+            }
+          }
+
+          // 2. Handle hash-based access_token or error from OAuth redirect
+          if (window.location.hash) {
+            const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+            const hashError =
+              hashParams.get('error_description') || hashParams.get('error');
+            if (hashError) {
+              setAuthError(hashError);
+              window.history.replaceState({}, document.title, window.location.pathname);
+            }
+            const accessToken = hashParams.get('access_token');
+            const refreshToken = hashParams.get('refresh_token');
+            const isRecoveryHash = hashParams.get('type') === 'recovery';
+            if (accessToken && refreshToken) {
+              const { data, error } = await supabase.auth.setSession({
+                access_token: accessToken,
+                refresh_token: refreshToken,
+              });
+              if (!error && data?.session) {
+                savePersistentSession(
+                  data.session.user,
+                  data.session.access_token,
+                  data.session.refresh_token
+                );
+                if (isRecoveryHash) {
+                  setPasswordRecoveryOpen(true);
+                }
+                window.history.replaceState({}, document.title, window.location.pathname);
+                void bootstrapUserSession(data.session.user);
+                return;
+              }
+            }
+          }
+        } catch (err) {
+          console.warn('URL auth recovery check:', err);
+        }
+
+        const { data: { session } } = await supabase.auth.getSession();
+        if (session?.user) {
+          savePersistentSession(session.user, session.access_token, session.refresh_token);
+          void bootstrapUserSession(session.user);
+          return;
+        }
+
+        const persistent = loadPersistentSession();
+        if (persistent?.token && persistent?.refreshToken) {
+          try {
+            const { data, error } = await supabase.auth.setSession({
+              access_token: persistent.token,
+              refresh_token: persistent.refreshToken,
+            });
+            if (!error && data?.session?.user) {
+              savePersistentSession(
+                data.session.user,
+                data.session.access_token,
+                data.session.refresh_token
+              );
+              void bootstrapUserSession(data.session.user);
+              return;
+            }
+          } catch {}
+        }
+
+        if (persistent?.user?.id) {
+          void bootstrapUserSession(persistent.user as any);
+        } else {
+          void bootstrapUserSession(null);
+        }
+      } catch (err) {
+        console.warn('Auth initialization fallback:', err);
+        const persistent = loadPersistentSession();
+        if (persistent?.user?.id) {
+          void bootstrapUserSession(persistent.user as any);
+        } else {
+          void bootstrapUserSession(null);
+        }
+      }
+    };
+
+    void initAuthSession().catch(() => {});
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
-      if (event === 'TOKEN_REFRESHED') return;
-      void bootstrapUserSession(session?.user ?? null);
+      if (event === 'PASSWORD_RECOVERY') {
+        setPasswordRecoveryOpen(true);
+      }
+      if (event === 'TOKEN_REFRESHED') {
+        if (session?.user) {
+          savePersistentSession(session.user, session.access_token, session.refresh_token);
+        }
+        return;
+      }
+      if (session?.user) {
+        savePersistentSession(session.user, session.access_token, session.refresh_token);
+        void bootstrapUserSession(session.user);
+      } else if (event === 'SIGNED_OUT') {
+        clearPersistentSession();
+        activeAuthUidRef.current = null;
+        void bootstrapUserSession(null);
+      } else {
+        const persistent = loadPersistentSession();
+        if (persistent?.user?.id) {
+          void bootstrapUserSession(persistent.user as any);
+        } else {
+          void bootstrapUserSession(null);
+        }
+      }
     });
+
+    const syncFromPersistentStorage = async () => {
+      const persistent = loadPersistentSession();
+      if (!persistent?.user?.id) return;
+      if (activeAuthUidRef.current === persistent.user.id) return;
+      if (persistent.token && persistent.refreshToken) {
+        try {
+          const { data } = await supabase.auth.setSession({
+            access_token: persistent.token,
+            refresh_token: persistent.refreshToken,
+          });
+          if (data?.session?.user) {
+            void bootstrapUserSession(data.session.user);
+            return;
+          }
+        } catch {}
+      }
+      void bootstrapUserSession(persistent.user as any);
+    };
+
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key === 'zynq_persistent_session' && e.newValue) {
+        void syncFromPersistentStorage();
+      }
+    };
+
+    let authChannel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        authChannel = new BroadcastChannel('zynq-auth');
+        authChannel.onmessage = () => {
+          void syncFromPersistentStorage();
+        };
+      } catch {}
+    }
+
+    window.addEventListener('storage', handleStorage);
 
     return () => {
       isMounted = false;
+      bootstrapUserSessionRef.current = null;
       subscription.unsubscribe();
+      window.removeEventListener('storage', handleStorage);
+      authChannel?.close();
     };
   }, []);
 
@@ -334,11 +575,11 @@ export default function App() {
 
   useEffect(() => {
     if (!authReady || !uid || !onboardingComplete) return;
-    void ensureTopicsExist();
-    void updatePresence(uid, true);
+    void ensureTopicsExist().catch(() => {});
+    void updatePresence(uid, true).catch(() => {});
 
     const handleBeforeUnload = () => {
-      void updatePresence(uid, false);
+      void updatePresence(uid, false).catch(() => {});
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => {
@@ -364,64 +605,121 @@ export default function App() {
 
     const loadPosts = async () => {
       try {
-        const { data } = await supabase
-          .from('posts')
-          .select('*')
-          .order('created_at', { ascending: false })
-          .limit(60);
-        if (!isMounted || !data) return;
-        setRawPosts(
-          data.map((p) => ({
-            id: p.id,
-            data: {
-              ...p,
-              authorId: p.author_id,
-              authorName: p.author_name,
-              authorHandle: p.author_handle,
-              authorInitials: p.author_initials,
-              authorAvatarUrl: p.author_avatar_url,
-              verifiedRole: p.verified_role,
-              imageUrl: p.image_url,
-              imageAspect: p.image_aspect,
-              videoUrl: p.video_url,
-              videoDuration: p.video_duration,
-              videoPosterUrl: p.video_poster_url,
-              videoVisualMode: p.video_visual_mode,
-              isReel: p.is_reel,
-              pollQuestion: p.poll_question,
-              pollOptions: p.poll_options,
-              pollVotes: p.poll_votes,
-              questionPrompt: p.question_prompt,
-              likesCount: p.likes_count,
-              commentsCount: p.comments_count,
-              savesCount: p.saves_count,
-              sharesCount: p.shares_count,
-              viewsCount: p.views_count,
-              isPinned: p.is_pinned,
-              createdAt: p.created_at,
-            },
-          }))
-        );
+        const [feedRes, ownRes, srvRows] = await Promise.all([
+          supabase
+            .from('posts')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(60),
+          supabase
+            .from('posts')
+            .select('*')
+            .eq('author_id', uid)
+            .order('created_at', { ascending: false })
+            .limit(100),
+          fetchServerPosts({ limit: 60 }),
+        ]);
+        if (!isMounted) return;
+        const feedRows = Array.isArray(feedRes.data) ? feedRes.data : [];
+        const ownRows = Array.isArray(ownRes.data) ? ownRes.data : [];
+        setHasMorePosts(feedRows.length === 60 || srvRows.length === 60);
+        const incoming = [...feedRows, ...ownRows, ...srvRows].map((p) => mapDbPostRow(p));
+        setRawPosts((prev) => {
+          const merged = new Map<string, RawPostDoc>();
+          for (const item of incoming) {
+            merged.set(item.id, item);
+          }
+          // Preserve older paginated items beyond initial feed window
+          const combinedWindow = [...feedRows, ...srvRows];
+          const feedIds = new Set(combinedWindow.map((r) => String(r.id)));
+          const ownIds = new Set(ownRows.map((r) => String(r.id)));
+          const oldestFeedTime = combinedWindow.length
+            ? Math.min(
+                ...combinedWindow.map((r) =>
+                  r.created_at ? new Date(String(r.created_at)).getTime() : Number.POSITIVE_INFINITY
+                )
+              )
+            : Number.POSITIVE_INFINITY;
+          for (const existing of prev) {
+            if (!merged.has(existing.id)) {
+              const t = existing.data.createdAt
+                ? new Date(String(existing.data.createdAt)).getTime()
+                : 0;
+              if (!feedIds.has(existing.id) && !ownIds.has(existing.id) && t < oldestFeedTime) {
+                merged.set(existing.id, existing);
+              }
+            }
+          }
+          return Array.from(merged.values()).sort((a, b) => {
+            const ta = a.data.createdAt ? new Date(String(a.data.createdAt)).getTime() : 0;
+            const tb = b.data.createdAt ? new Date(String(b.data.createdAt)).getTime() : 0;
+            return tb - ta;
+          });
+        });
       } finally {
         if (isMounted) setLoadingPosts(false);
       }
     };
 
     const loadLikes = async () => {
-      const { data } = await supabase.from('likes').select('post_id').eq('user_id', uid).limit(200);
-      if (isMounted && data) setLikedIds(new Set(data.map((l) => String(l.post_id))));
+      const [{ data }, srv] = await Promise.all([
+        supabase.from('likes').select('post_id').eq('user_id', uid).limit(200),
+        fetchServerPostInteractions(),
+      ]);
+      if (!isMounted) return;
+      const next = new Set<string>(srv.likes);
+      if (data) {
+        for (const l of data) next.add(String(l.post_id));
+      }
+      setLikedIds(next);
     };
 
     const loadSaves = async () => {
-      const { data } = await supabase.from('saves').select('post_id').eq('user_id', uid).limit(200);
-      if (isMounted && data) setSavedIds(new Set(data.map((s) => String(s.post_id))));
+      const [{ data }, srv] = await Promise.all([
+        supabase.from('saves').select('post_id').eq('user_id', uid).limit(200),
+        fetchServerPostInteractions(),
+      ]);
+      if (!isMounted) return;
+      const savedPostIds = Array.from(
+        new Set([
+          ...srv.saves,
+          ...(data ? data.map((s) => String(s.post_id)) : []),
+        ])
+      );
+      setSavedIds(new Set(savedPostIds));
+      if (savedPostIds.length > 0) {
+        const supaSaveIds = savedPostIds.filter((id) => !id.startsWith('srv_')).slice(0, 60);
+        const { data: savedPostsData } = supaSaveIds.length
+          ? await supabase.from('posts').select('*').in('id', supaSaveIds)
+          : { data: [] };
+        if (!isMounted || !savedPostsData || savedPostsData.length === 0) return;
+        setRawPosts((prev) => {
+          const merged = new Map(prev.map((item) => [item.id, item]));
+          for (const row of savedPostsData) {
+            const mapped = mapDbPostRow(row);
+            if (!merged.has(mapped.id)) {
+              merged.set(mapped.id, mapped);
+            }
+          }
+          return Array.from(merged.values()).sort((a, b) => {
+            const ta = a.data.createdAt ? new Date(String(a.data.createdAt)).getTime() : 0;
+            const tb = b.data.createdAt ? new Date(String(b.data.createdAt)).getTime() : 0;
+            return tb - ta;
+          });
+        });
+      }
     };
 
     const loadPollVotes = async () => {
-      const { data } = await supabase.from('poll_votes').select('post_id, option_id').eq('user_id', uid).limit(200);
-      if (!isMounted || !data) return;
-      const map: Record<string, string> = {};
-      for (const v of data) map[String(v.post_id)] = String(v.option_id);
+      const [{ data }, srv] = await Promise.all([
+        supabase.from('poll_votes').select('post_id, option_id').eq('user_id', uid).limit(200),
+        fetchServerPostInteractions(),
+      ]);
+      if (!isMounted) return;
+      const map: Record<string, string> = { ...srv.pollVotes };
+      if (data) {
+        for (const v of data) map[String(v.post_id)] = String(v.option_id);
+      }
       setPollVotesByPost(map);
     };
 
@@ -447,177 +745,199 @@ export default function App() {
     };
 
     const loadTopicFollows = async () => {
-      const { data } = await supabase.from('topic_follows').select('topic_name').eq('user_id', uid).limit(20);
-      if (isMounted && data) setJoinedTopics(new Set(data.map((tf) => tf.topic_name as TopicName)));
+      try {
+        const { data } = await supabase.from('topic_follows').select('topic_name').eq('user_id', uid).limit(20);
+        if (isMounted && data) setJoinedTopics(new Set(data.map((tf) => tf.topic_name as TopicName)));
+      } catch {}
     };
 
     const loadConversations = async () => {
-      const { data } = await supabase.from('conversations').select('*').contains('participant_ids', [uid]).limit(50);
-      if (!isMounted || !data) return;
-      setConversations(
-        data.map((c) => ({
-          id: c.id,
-          participantIds: c.participant_ids,
-          participantA: c.participant_a,
-          participantB: c.participant_b,
-          lastMessage: c.last_message,
-          lastSenderId: c.last_sender_id,
-          unreadByA: c.unread_by_a,
-          unreadByB: c.unread_by_b,
-          updatedAt: c.updated_at,
-          createdAt: c.created_at,
-        }))
-      );
+      try {
+        const { data } = await supabase.from('conversations').select('*').contains('participant_ids', [uid]).limit(50);
+        if (!isMounted || !data) return;
+        setConversations(
+          data.map((c) => ({
+            id: c.id,
+            participantIds: c.participant_ids,
+            participantA: c.participant_a,
+            participantB: c.participant_b,
+            lastMessage: c.last_message,
+            lastSenderId: c.last_sender_id,
+            unreadByA: c.unread_by_a,
+            unreadByB: c.unread_by_b,
+            updatedAt: c.updated_at,
+            createdAt: c.created_at,
+          }))
+        );
+      } catch {}
     };
 
     const loadMessages = async () => {
-      const { data } = await supabase.from('messages').select('*').contains('participant_ids', [uid]).limit(250);
-      if (!isMounted || !data) return;
-      setMessagesList(
-        data.map((m) => ({
-          id: m.id,
-          conversationId: m.conversation_id,
-          participantIds: m.participant_ids,
-          senderId: m.sender_id,
-          recipientId: m.recipient_id,
-          text: m.text,
-          createdAt: m.created_at,
-        }))
-      );
+      try {
+        const { data } = await supabase.from('messages').select('*').contains('participant_ids', [uid]).limit(250);
+        if (!isMounted || !data) return;
+        setMessagesList(
+          data.map((m) => ({
+            id: m.id,
+            conversationId: m.conversation_id,
+            participantIds: m.participant_ids,
+            senderId: m.sender_id,
+            recipientId: m.recipient_id,
+            text: m.text,
+            createdAt: m.created_at,
+          }))
+        );
+      } catch {}
     };
 
     const loadNotifications = async () => {
-      const { data } = await supabase.from('notifications').select('*').eq('recipient_id', uid).limit(50);
-      if (!isMounted || !data) return;
-      setRawNotifications(
-        data.map((n) => ({
-          id: n.id,
-          recipientId: n.recipient_id,
-          actorId: n.actor_id,
-          actorName: n.actor_name,
-          actorHandle: n.actor_handle,
-          actorInitials: n.actor_initials,
-          type: n.type,
-          message: n.message,
-          postId: n.post_id,
-          read: n.read,
-          createdAt: n.created_at,
-        }))
-      );
+      try {
+        const { data } = await supabase.from('notifications').select('*').eq('recipient_id', uid).limit(50);
+        if (!isMounted || !data) return;
+        setRawNotifications(
+          data.map((n) => ({
+            id: n.id,
+            recipientId: n.recipient_id,
+            actorId: n.actor_id,
+            actorName: n.actor_name,
+            actorHandle: n.actor_handle,
+            actorInitials: n.actor_initials,
+            type: n.type,
+            message: n.message,
+            postId: n.post_id,
+            read: n.read,
+            createdAt: n.created_at,
+          }))
+        );
+      } catch {}
     };
 
     const loadLearningProgress = async () => {
-      const { data: lr } = await supabase.from('learning_progress').select('*').eq('user_id', uid).maybeSingle();
-      if (!isMounted || !lr) return;
-      setLearningProgress({
-        userId: lr.user_id,
-        xp: lr.xp,
-        nextLevelXp: lr.next_level_xp,
-        level: lr.level,
-        streakDays: lr.streak_days,
-        lastDailyDate: lr.last_daily_date,
-        completedLessonIds: lr.completed_lesson_ids || [],
-        solvedQuizIds: lr.solved_quiz_ids || [],
-        totalQuizzesAttempted: lr.total_quizzes_attempted,
-        totalQuizzesCorrect: lr.total_quizzes_correct,
-        updatedAt: lr.updated_at,
-      });
+      try {
+        const { data: lr } = await supabase.from('learning_progress').select('*').eq('user_id', uid).maybeSingle();
+        if (!isMounted || !lr) return;
+        setLearningProgress({
+          userId: lr.user_id,
+          xp: lr.xp,
+          nextLevelXp: lr.next_level_xp,
+          level: lr.level,
+          streakDays: lr.streak_days,
+          lastDailyDate: lr.last_daily_date,
+          completedLessonIds: lr.completed_lesson_ids || [],
+          solvedQuizIds: lr.solved_quiz_ids || [],
+          totalQuizzesAttempted: lr.total_quizzes_attempted,
+          totalQuizzesCorrect: lr.total_quizzes_correct,
+          updatedAt: lr.updated_at,
+        });
+      } catch {}
     };
 
     const loadAiChats = async () => {
-      const { data } = await supabase
-        .from('ai_chats')
-        .select('*')
-        .eq('user_id', uid)
-        .order('created_at', { ascending: false })
-        .limit(40);
-      if (!isMounted || !data) return;
-      setRawAiChats(
-        [...data].reverse().map((ac) => ({
-          id: ac.id,
-          userId: ac.user_id,
-          role: ac.role,
-          mode: ac.mode,
-          topic: ac.topic,
-          text: ac.text,
-          contextLabel: ac.context_label,
-          quizData: ac.quiz_data,
-          createdAt: ac.created_at,
-        }))
-      );
+      try {
+        const { data } = await supabase
+          .from('ai_chats')
+          .select('*')
+          .eq('user_id', uid)
+          .order('created_at', { ascending: false })
+          .limit(40);
+        if (!isMounted || !data) return;
+        setRawAiChats(
+          [...data].reverse().map((ac) => ({
+            id: ac.id,
+            userId: ac.user_id,
+            role: ac.role,
+            mode: ac.mode,
+            topic: ac.topic,
+            text: ac.text,
+            contextLabel: ac.context_label,
+            quizData: ac.quiz_data,
+            createdAt: ac.created_at,
+          }))
+        );
+      } catch {}
     };
 
     const loadDrafts = async () => {
-      const { data } = await supabase.from('drafts').select('*').eq('author_id', uid).limit(30);
-      if (!isMounted || !data) return;
-      setDrafts(
-        data.map((dr) => ({
-          id: dr.id,
-          authorId: dr.author_id,
-          kind: dr.kind,
-          topic: dr.topic,
-          caption: dr.caption,
-          pollQuestion: dr.poll_question,
-          pollOptions: dr.poll_options,
-          questionPrompt: dr.question_prompt,
-          lessonTitle: dr.lesson_title,
-          lessonTakeaway: dr.lesson_takeaway,
-          videoDuration: dr.video_duration,
-          createdAt: dr.created_at,
-          updatedAt: dr.updated_at,
-        }))
-      );
+      try {
+        const { data } = await supabase.from('drafts').select('*').eq('author_id', uid).limit(30);
+        if (!isMounted || !data) return;
+        setDrafts(
+          data.map((dr) => ({
+            id: dr.id,
+            authorId: dr.author_id,
+            kind: dr.kind,
+            topic: dr.topic,
+            caption: dr.caption,
+            pollQuestion: dr.poll_question,
+            pollOptions: dr.poll_options,
+            questionPrompt: dr.question_prompt,
+            lessonTitle: dr.lesson_title,
+            lessonTakeaway: dr.lesson_takeaway,
+            videoDuration: dr.video_duration,
+            createdAt: dr.created_at,
+            updatedAt: dr.updated_at,
+          }))
+        );
+      } catch {}
     };
 
     const loadBlocks = async () => {
-      const { data } = await supabase.from('blocks').select('target_id').eq('user_id', uid).limit(100);
-      if (isMounted && data) setBlockedIds(new Set(data.map((b) => String(b.target_id))));
+      try {
+        const { data } = await supabase.from('blocks').select('target_id').eq('user_id', uid).limit(100);
+        if (isMounted && data) setBlockedIds(new Set(data.map((b) => String(b.target_id))));
+      } catch {}
     };
 
     const loadMutedTopics = async () => {
-      const { data } = await supabase.from('muted_topics').select('topic_name').eq('user_id', uid).limit(20);
-      if (isMounted && data) setMutedTopics(new Set(data.map((mt) => mt.topic_name as TopicName)));
+      try {
+        const { data } = await supabase.from('muted_topics').select('topic_name').eq('user_id', uid).limit(20);
+        if (isMounted && data) setMutedTopics(new Set(data.map((mt) => mt.topic_name as TopicName)));
+      } catch {}
     };
 
     const loadFeaturedItems = async () => {
-      const { data } = await supabase.from('featured_items').select('*').limit(30);
-      if (!isMounted || !data) return;
-      setFeaturedItems(
-        data.map((fi) => ({
-          id: fi.id,
-          itemType: fi.item_type,
-          itemKey: fi.item_key,
-          title: fi.title,
-          subtitle: fi.subtitle,
-          featuredBy: fi.featured_by,
-          createdAt: fi.created_at,
-        }))
-      );
+      try {
+        const { data } = await supabase.from('featured_items').select('*').limit(30);
+        if (!isMounted || !data) return;
+        setFeaturedItems(
+          data.map((fi) => ({
+            id: fi.id,
+            itemType: fi.item_type,
+            itemKey: fi.item_key,
+            title: fi.title,
+            subtitle: fi.subtitle,
+            featuredBy: fi.featured_by,
+            createdAt: fi.created_at,
+          }))
+        );
+      } catch {}
     };
 
     const loadPremiumRequests = async () => {
-      const { data } = await supabase.from('premium_requests').select('*').eq('user_id', uid).limit(10);
-      if (!isMounted || !data) return;
-      setUserPremiumRequests(
-        data.map((pr) => ({
-          id: pr.id,
-          userId: pr.user_id,
-          username: pr.username,
-          userEmail: pr.user_email,
-          plan: pr.plan,
-          amountGhs: pr.amount_ghs,
-          paymentMethod: pr.payment_method,
-          telecelNumber: pr.telecel_number,
-          accountName: pr.account_name,
-          transactionRef: pr.transaction_ref,
-          status: pr.status,
-          adminNote: pr.admin_note,
-          premiumStartedAt: pr.premium_started_at,
-          premiumExpiresAt: pr.premium_expires_at,
-          createdAt: pr.created_at,
-          updatedAt: pr.updated_at,
-        }))
-      );
+      try {
+        const { data } = await supabase.from('premium_requests').select('*').eq('user_id', uid).limit(10);
+        if (!isMounted || !data) return;
+        setUserPremiumRequests(
+          data.map((pr) => ({
+            id: pr.id,
+            userId: pr.user_id,
+            username: pr.username,
+            userEmail: pr.user_email,
+            plan: pr.plan,
+            amountGhs: pr.amount_ghs,
+            paymentMethod: pr.payment_method,
+            telecelNumber: pr.telecel_number,
+            accountName: pr.account_name,
+            transactionRef: pr.transaction_ref,
+            status: pr.status,
+            adminNote: pr.admin_note,
+            premiumStartedAt: pr.premium_started_at,
+            premiumExpiresAt: pr.premium_expires_at,
+            createdAt: pr.created_at,
+            updatedAt: pr.updated_at,
+          }))
+        );
+      } catch {}
     };
 
     const tableRefreshers: Record<string, () => Promise<void>> = {
@@ -691,10 +1011,19 @@ export default function App() {
       })
       .subscribe();
 
+    // High-frequency real-time polling sync for chat messages just like WhatsApp
+    const chatInterval = setInterval(() => {
+      if (isMounted) {
+        void loadConversations().catch(() => {});
+        void loadMessages().catch(() => {});
+      }
+    }, 3000);
+
     return () => {
       isMounted = false;
+      clearInterval(chatInterval);
       Object.values(pendingTimers).forEach((id) => window.clearTimeout(id));
-      supabase.removeChannel(channel);
+      void supabase.removeChannel(channel).catch(() => {});
     };
   }, [authReady, uid]);
 
@@ -708,9 +1037,28 @@ export default function App() {
     return () => window.removeEventListener('beforeinstallprompt', handler);
   }, []);
 
-  const currentProfile = uid ? profilesById[uid] ?? null : null;
+  const currentProfile = uid ? profilesById[uid] ?? userAccount?.profile ?? null : null;
   const notificationPrefs: NotificationPrefs =
     currentProfile?.notificationPrefs ?? DEFAULT_NOTIFICATION_PREFS;
+
+  const handleLogout = async () => {
+    clearPersistentSession();
+    try {
+      if (currentProfile?.uid) {
+        await logoutUser(currentProfile.uid);
+      } else {
+        await logoutUser();
+      }
+    } catch {}
+    if (bootstrapUserSessionRef.current) {
+      void bootstrapUserSessionRef.current(null);
+    } else {
+      setSupabaseUser(null);
+      setUserAccount(null);
+      setProfilesById({});
+    }
+    showToast('Logged out');
+  };
 
   // Browser Push Notification hook for newly arriving unread notifications
   useEffect(() => {
@@ -796,7 +1144,11 @@ export default function App() {
         mentions: Array.isArray(d.mentions) ? (d.mentions as string[]) : undefined,
         pollQuestion: d.pollQuestion ? String(d.pollQuestion) : undefined,
         pollOptions: Array.isArray(d.pollOptions)
-          ? (d.pollOptions as FeedPost['pollOptions'])
+          ? (d.pollOptions as Array<Record<string, any>>).map((opt, idx) => ({
+              id: String(opt.id ?? `opt_${idx}`),
+              label: String(opt.label ?? opt.text ?? ''),
+              votes: Number(opt.votes ?? 0),
+            }))
           : undefined,
         votedOptionId: pollVotesByPost[item.id] ?? null,
         questionPrompt: d.questionPrompt ? String(d.questionPrompt) : undefined,
@@ -857,10 +1209,14 @@ export default function App() {
   }, [rawAiChats]);
 
   const orbits: TopicOrbit[] = useMemo(() => {
+    const postCountsByTopic: Record<string, number> = {};
+    for (const p of allRealPosts) {
+      postCountsByTopic[p.topic] = (postCountsByTopic[p.topic] ?? 0) + 1;
+    }
     return TOPIC_ORBITS.map((base) => {
       const live = topicDocs[base.name];
-      const followersCount = live?.followersCount ?? 0;
-      const postsCount = live?.postsCount ?? 0;
+      const followersCount = Math.max(0, live?.followersCount ?? 0);
+      const postsCount = postCountsByTopic[base.name] ?? 0;
       return {
         name: base.name,
         summary: live?.summary || base.summary,
@@ -871,7 +1227,7 @@ export default function App() {
         isJoined: joinedTopics.has(base.name),
       };
     });
-  }, [topicDocs, joinedTopics]);
+  }, [topicDocs, joinedTopics, allRealPosts]);
 
   const lessons: LessonCourse[] = useMemo(() => {
     const completed = new Set(learningProgress?.completedLessonIds ?? []);
@@ -1019,7 +1375,18 @@ export default function App() {
   }
 
   if (!supabaseUser) {
-    return <AuthGate />;
+    return (
+      <AuthGate
+        initialError={authError}
+        onAuthenticated={(user) => {
+          setAuthError(null);
+          savePersistentSession(user);
+          if (bootstrapUserSessionRef.current) {
+            void bootstrapUserSessionRef.current(user);
+          }
+        }}
+      />
+    );
   }
 
   if (!userAccount?.onboardingComplete || !currentProfile) {
@@ -1065,7 +1432,7 @@ export default function App() {
         status={currentProfile.accountStatus}
         reason={currentProfile.suspensionReason}
         handle={currentProfile.username}
-        onLogout={() => void logoutUser(currentProfile.uid)}
+        onLogout={() => void handleLogout()}
       />
     );
   }
@@ -1157,6 +1524,58 @@ export default function App() {
     });
   };
 
+  const handleLoadMorePosts = async () => {
+    if (loadingMorePosts || rawPosts.length === 0) return;
+    const oldestIso = rawPosts.reduce<string | null>((oldest, item) => {
+      const c = typeof item.data.createdAt === 'string' ? item.data.createdAt : null;
+      if (!c) return oldest;
+      if (!oldest) return c;
+      return new Date(c).getTime() < new Date(oldest).getTime() ? c : oldest;
+    }, null);
+    if (!oldestIso) {
+      setHasMorePosts(false);
+      return;
+    }
+
+    setLoadingMorePosts(true);
+    try {
+      const [{ data }, srvRows] = await Promise.all([
+        supabase
+          .from('posts')
+          .select('*')
+          .lt('created_at', oldestIso)
+          .order('created_at', { ascending: false })
+          .limit(60),
+        fetchServerPosts({ limit: 60, before: oldestIso }),
+      ]);
+
+      const supaRows = Array.isArray(data) ? data : [];
+      const combined = [...supaRows, ...srvRows];
+      if (combined.length === 0) {
+        setHasMorePosts(false);
+        return;
+      }
+
+      setHasMorePosts(supaRows.length === 60 || srvRows.length === 60);
+      setRawPosts((prev) => {
+        const merged = new Map(prev.map((item) => [item.id, item]));
+        for (const row of combined) {
+          const mapped = mapDbPostRow(row);
+          if (!merged.has(mapped.id)) {
+            merged.set(mapped.id, mapped);
+          }
+        }
+        return Array.from(merged.values()).sort((a, b) => {
+          const ta = a.data.createdAt ? new Date(String(a.data.createdAt)).getTime() : 0;
+          const tb = b.data.createdAt ? new Date(String(b.data.createdAt)).getTime() : 0;
+          return tb - ta;
+        });
+      });
+    } finally {
+      setLoadingMorePosts(false);
+    }
+  };
+
   const findPostOrSample = (postId: string) =>
     allRealPosts.find((p) => p.id === postId) ??
     reelsList.find((p) => p.id === postId);
@@ -1168,7 +1587,51 @@ export default function App() {
       setSampleLikes((prev) => ({ ...prev, [postId]: !prev[postId] }));
       return;
     }
-    void toggleLikePost(post, currentProfile, Boolean(post.liked));
+    const wasLiked = Boolean(post.liked);
+    const delta = wasLiked ? -1 : 1;
+
+    setLikedIds((prev) => {
+      const next = new Set(prev);
+      if (wasLiked) next.delete(postId);
+      else next.add(postId);
+      return next;
+    });
+    setRawPosts((prev) =>
+      prev.map((item) =>
+        item.id === postId
+          ? {
+              ...item,
+              data: {
+                ...item.data,
+                likesCount: Math.max(0, Number(item.data.likesCount ?? 0) + delta),
+              },
+            }
+          : item
+      )
+    );
+
+    void toggleLikePost(post, currentProfile, wasLiked).catch((err) => {
+      setLikedIds((prev) => {
+        const next = new Set(prev);
+        if (wasLiked) next.add(postId);
+        else next.delete(postId);
+        return next;
+      });
+      setRawPosts((prev) =>
+        prev.map((item) =>
+          item.id === postId
+            ? {
+                ...item,
+                data: {
+                  ...item.data,
+                  likesCount: Math.max(0, Number(item.data.likesCount ?? 0) - delta),
+                },
+              }
+            : item
+        )
+      );
+      showToast(err instanceof Error ? err.message : 'Could not update like');
+    });
   };
 
   const handleToggleSave = async (postId: string) => {
@@ -1180,61 +1643,203 @@ export default function App() {
       showToast(next ? 'Bookmarked locally' : 'Removed bookmark');
       return;
     }
-    const nextSaved = !post.saved;
-    await toggleSavePost(postId, currentProfile.uid, Boolean(post.saved));
+    const wasSaved = Boolean(post.saved);
+    const nextSaved = !wasSaved;
+    const delta = nextSaved ? 1 : -1;
+
+    setSavedIds((prev) => {
+      const next = new Set(prev);
+      if (wasSaved) next.delete(postId);
+      else next.add(postId);
+      return next;
+    });
+    setRawPosts((prev) =>
+      prev.map((item) =>
+        item.id === postId
+          ? {
+              ...item,
+              data: {
+                ...item.data,
+                savesCount: Math.max(0, Number(item.data.savesCount ?? 0) + delta),
+              },
+            }
+          : item
+      )
+    );
     showToast(nextSaved ? 'Bookmarked to You' : 'Removed from Bookmarks');
+
+    try {
+      await toggleSavePost(postId, currentProfile.uid, wasSaved);
+    } catch (err) {
+      setSavedIds((prev) => {
+        const next = new Set(prev);
+        if (wasSaved) next.add(postId);
+        else next.delete(postId);
+        return next;
+      });
+      setRawPosts((prev) =>
+        prev.map((item) =>
+          item.id === postId
+            ? {
+                ...item,
+                data: {
+                  ...item.data,
+                  savesCount: Math.max(0, Number(item.data.savesCount ?? 0) - delta),
+                },
+              }
+            : item
+        )
+      );
+      showToast(err instanceof Error ? err.message : 'Could not update bookmark');
+    }
   };
 
   const handleVotePoll = (postId: string, optionId: string) => {
     const post = allRealPosts.find((p) => p.id === postId);
     if (!post) return;
-    void votePollOption(post, currentProfile.uid, optionId, post.votedOptionId ?? null);
+    const previousOptionId = post.votedOptionId ?? null;
+    if (previousOptionId === optionId) return;
+
+    setPollVotesByPost((prev) => ({ ...prev, [postId]: optionId }));
+    setRawPosts((prev) =>
+      prev.map((item) => {
+        if (item.id !== postId || !Array.isArray(item.data.pollOptions)) return item;
+        const nextOpts = (item.data.pollOptions as Array<Record<string, any>>).map((opt) => {
+          const id = String(opt.id ?? '');
+          let votes = Number(opt.votes ?? 0);
+          if (previousOptionId && id === previousOptionId) votes = Math.max(0, votes - 1);
+          if (id === optionId) votes += 1;
+          return { ...opt, votes };
+        });
+        return {
+          ...item,
+          data: {
+            ...item.data,
+            pollOptions: nextOpts,
+          },
+        };
+      })
+    );
+
+    void votePollOption(post, currentProfile.uid, optionId, previousOptionId).catch((err) => {
+      showToast(err instanceof Error ? err.message : 'Could not save vote');
+    });
   };
 
   const handleAddComment = async (postId: string, text: string) => {
     const post = allRealPosts.find((p) => p.id === postId);
     if (!post) return;
     await addPostComment(post, currentProfile, text);
-    await notifyMentionsInText(text, currentProfile, profilesById, post.id);
+    setRawPosts((prev) =>
+      prev.map((item) =>
+        item.id === postId
+          ? {
+              ...item,
+              data: {
+                ...item.data,
+                commentsCount: Number(item.data.commentsCount ?? 0) + 1,
+              },
+            }
+          : item
+      )
+    );
+    void notifyMentionsInText(text, currentProfile, profilesById, post.id).catch(() => {});
   };
 
-  const handleShare = async (postId: string) => {
+  const handleShare = (postId: string) => {
     const post = findPostOrSample(postId);
-    const shareUrl = getDeepLinkUrl(
-      post?.kind === 'video' ? { reel: postId } : { post: postId }
+    const isReel = post?.kind === 'video';
+    const shareUrl = getDeepLinkUrl(isReel ? { reel: postId } : { post: postId });
+    const authorLabel = post?.author?.handle ? `@${post.author.handle}` : 'ZYNQ';
+    const snippet = (post?.caption || '').trim().slice(0, 110);
+    setShareTarget({
+      id: postId,
+      kind: isReel ? 'reel' : 'post',
+      title: `${authorLabel} · ${post?.topic || 'Pulse'}`,
+      text: snippet
+        ? `${authorLabel} on ZYNQ: "${snippet}${
+            (post?.caption?.length || 0) > 110 ? '…' : ''
+          }"`
+        : `Check out this ${isReel ? 'reel' : 'post'} on ZYNQ`,
+      url: shareUrl,
+      authorHandle: post?.author?.handle,
+      isFallbackSample: post?.isFallbackSample,
+    });
+  };
+
+  const handleCommitShare = (target: ShareTarget) => {
+    if (target.kind === 'profile' || target.isFallbackSample) return;
+    setRawPosts((prev) =>
+      prev.map((item) =>
+        item.id === target.id
+          ? {
+              ...item,
+              data: {
+                ...item.data,
+                sharesCount: Number(item.data.sharesCount ?? 0) + 1,
+              },
+            }
+          : item
+      )
     );
-    try {
-      await navigator.clipboard.writeText(shareUrl);
-      showToast('Share link copied');
-    } catch {
-      showToast('Shared');
-    }
-    if (post && !post.isFallbackSample) {
-      await incrementPostShare(postId);
-    }
+    void incrementPostShare(target.id).catch(() => {});
   };
 
   const handleOpenPremium = () => {
     setPremiumOpen(true);
-    void trackAnalyticsEvent(currentProfile.uid, 'premium_viewed');
+    void trackAnalyticsEvent(currentProfile.uid, 'premium_viewed').catch(() => {});
   };
 
   const handleDeletePost = async (post: FeedPost) => {
     if (post.isFallbackSample) return;
     const topicPostsCount = topicDocs[post.topic]?.postsCount ?? 0;
-    await deleteOwnPost(post.id, post.topic, topicPostsCount);
-    showToast('Post deleted');
+    try {
+      await deleteOwnPost(post.id, post.topic, topicPostsCount);
+      setRawPosts((prev) => prev.filter((item) => item.id !== post.id));
+      showToast('Post deleted');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not delete post');
+    }
   };
 
   const handlePinPost = async (post: FeedPost) => {
     if (post.isFallbackSample) return;
-    await togglePinPost(
-      currentProfile.uid,
-      post.id,
-      Boolean(post.isPinned),
-      currentProfile.pinnedPostId
-    );
-    showToast(post.isPinned ? 'Unpinned from profile' : 'Pinned to profile');
+    const nextPinned = !post.isPinned;
+    try {
+      await togglePinPost(
+        currentProfile.uid,
+        post.id,
+        Boolean(post.isPinned),
+        currentProfile.pinnedPostId
+      );
+      setProfilesById((prev) => {
+        const cur = prev[currentProfile.uid];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [currentProfile.uid]: {
+            ...cur,
+            pinnedPostId: nextPinned ? post.id : undefined,
+          },
+        };
+      });
+      setRawPosts((prev) =>
+        prev.map((item) =>
+          item.data.authorId === currentProfile.uid
+            ? {
+                ...item,
+                data: {
+                  ...item.data,
+                  isPinned: nextPinned && item.id === post.id,
+                },
+              }
+            : item
+        )
+      );
+      showToast(post.isPinned ? 'Unpinned from profile' : 'Pinned to profile');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not pin post');
+    }
   };
 
   const handleOpenReels = (target?: FeedPost) => {
@@ -1246,7 +1851,7 @@ export default function App() {
 
   const handleViewReel = (reel: FeedPost) => {
     if (reel.isFallbackSample) return;
-    void incrementReelView(reel.id);
+    void incrementReelView(reel.id).catch(() => {});
   };
 
   const handleAskAiPost = (post: FeedPost) => {
@@ -1333,7 +1938,35 @@ export default function App() {
       topic,
       caption: text,
     });
-    await notifyMentionsInText(text, currentProfile, profilesById, postId);
+    setRawPosts((prev) => {
+      if (prev.some((p) => p.id === postId)) return prev;
+      return [
+        {
+          id: postId,
+          data: {
+            id: postId,
+            authorId: currentProfile.uid,
+            authorName: currentProfile.displayName,
+            authorHandle: currentProfile.username,
+            authorInitials: currentProfile.initials,
+            authorAvatarUrl: currentProfile.avatarUrl,
+            verifiedRole: currentProfile.interests?.[0],
+            kind: 'text',
+            topic,
+            caption: text,
+            likesCount: 0,
+            commentsCount: 0,
+            savesCount: 0,
+            sharesCount: 0,
+            viewsCount: 0,
+            isPinned: false,
+            createdAt: new Date().toISOString(),
+          },
+        },
+        ...prev,
+      ];
+    });
+    void notifyMentionsInText(text, currentProfile, profilesById, postId).catch(() => {});
     void trackAnalyticsEvent(currentProfile.uid, 'post_created', topic);
     showToast('Posted to Pulse');
   };
@@ -1345,6 +1978,20 @@ export default function App() {
           ? 'image'
           : 'text'
         : payload.kind;
+
+    const lessonObj =
+      payload.kind === 'lesson' && payload.lessonTitle
+        ? {
+            title: payload.lessonTitle,
+            duration: '2 min read',
+            takeaway: payload.lessonTakeaway ?? payload.caption,
+            difficulty: 'Intro' as const,
+            steps: [
+              payload.lessonTakeaway ?? payload.caption,
+              payload.caption,
+            ],
+          }
+        : undefined;
 
     const newPostId = await createPost(currentProfile, {
       kind: mappedKind,
@@ -1360,27 +2007,62 @@ export default function App() {
       pollQuestion: payload.pollQuestion,
       pollOptions: payload.pollOptions,
       questionPrompt: payload.questionPrompt,
-      lesson:
-        payload.kind === 'lesson' && payload.lessonTitle
-          ? {
-              title: payload.lessonTitle,
-              duration: '2 min read',
-              takeaway: payload.lessonTakeaway ?? payload.caption,
-              difficulty: 'Intro',
-              steps: [
-                payload.lessonTakeaway ?? payload.caption,
-                payload.caption,
-              ],
-            }
-          : undefined,
+      lesson: lessonObj,
     });
 
-    await notifyMentionsInText(
+    setRawPosts((prev) => {
+      if (prev.some((p) => p.id === newPostId)) return prev;
+      return [
+        {
+          id: newPostId,
+          data: {
+            id: newPostId,
+            authorId: currentProfile.uid,
+            authorName: currentProfile.displayName,
+            authorHandle: currentProfile.username,
+            authorInitials: currentProfile.initials,
+            authorAvatarUrl: currentProfile.avatarUrl,
+            verifiedRole: currentProfile.interests?.[0],
+            kind: mappedKind,
+            topic: payload.topic,
+            caption: payload.caption,
+            imageUrl: payload.imageUrl,
+            imageAspect: payload.imageUrl ? '4:3' : undefined,
+            videoUrl: payload.videoUrl,
+            videoDuration: payload.videoDuration,
+            videoPosterUrl: payload.videoPosterUrl,
+            videoVisualMode: payload.kind === 'video' ? 'tactics' : undefined,
+            isReel: payload.kind === 'video',
+            pollQuestion: payload.pollQuestion,
+            pollOptions: payload.pollOptions
+              ? payload.pollOptions.map((opt, i) => ({
+                  id: `opt_${i}`,
+                  label: opt,
+                  text: opt,
+                  votes: 0,
+                }))
+              : undefined,
+            questionPrompt: payload.questionPrompt,
+            lesson: lessonObj,
+            likesCount: 0,
+            commentsCount: 0,
+            savesCount: 0,
+            sharesCount: 0,
+            viewsCount: 0,
+            isPinned: false,
+            createdAt: new Date().toISOString(),
+          },
+        },
+        ...prev,
+      ];
+    });
+
+    void notifyMentionsInText(
       `${payload.caption} ${payload.questionPrompt || ''}`,
       currentProfile,
       profilesById,
       newPostId
-    );
+    ).catch(() => {});
 
     if (payload.activeDraftId) {
       await deletePostDraft(payload.activeDraftId).catch(() => {});
@@ -1400,14 +2082,113 @@ export default function App() {
 
   const handleToggleJoinOrbit = async (topic: TopicName) => {
     const currentlyJoined = joinedTopics.has(topic);
-    const currentCount = topicDocs[topic]?.followersCount ?? 0;
-    await toggleFollowTopic(currentProfile.uid, topic, currentlyJoined, currentCount);
+    const currentCount = Math.max(0, topicDocs[topic]?.followersCount ?? 0);
+    const optimisticNextCount = currentlyJoined
+      ? Math.max(0, currentCount - 1)
+      : currentCount + 1;
+
+    setJoinedTopics((prev) => {
+      const next = new Set(prev);
+      if (currentlyJoined) {
+        next.delete(topic);
+      } else {
+        next.add(topic);
+      }
+      return next;
+    });
+
+    setTopicDocs((prev) => {
+      const existing = prev[topic];
+      const baseSummary =
+        existing?.summary ||
+        TOPIC_ORBITS.find((o) => o.name === topic)?.summary ||
+        '';
+      return {
+        ...prev,
+        [topic]: {
+          name: topic,
+          summary: baseSummary,
+          followersCount: optimisticNextCount,
+          postsCount: existing?.postsCount ?? 0,
+          updatedAt: new Date().toISOString(),
+        },
+      };
+    });
+
+    try {
+      const savedCount = await toggleFollowTopic(
+        currentProfile.uid,
+        topic,
+        currentlyJoined,
+        currentCount
+      );
+      setTopicDocs((prev) => {
+        const existing = prev[topic];
+        if (!existing) return prev;
+        return {
+          ...prev,
+          [topic]: {
+            ...existing,
+            followersCount: savedCount,
+          },
+        };
+      });
+    } catch {
+      // Revert on failure
+      setJoinedTopics((prev) => {
+        const next = new Set(prev);
+        if (currentlyJoined) {
+          next.add(topic);
+        } else {
+          next.delete(topic);
+        }
+        return next;
+      });
+      setTopicDocs((prev) => {
+        const existing = prev[topic];
+        if (!existing) return prev;
+        return {
+          ...prev,
+          [topic]: {
+            ...existing,
+            followersCount: currentCount,
+          },
+        };
+      });
+    }
   };
 
   const handleToggleFollowPerson = async (authorId: string) => {
     const target = profilesById[authorId];
     if (!target || target.uid === currentProfile.uid) return;
-    await toggleFollowUser(currentProfile, target, followingIds.has(authorId));
+    const isFollowing = followingIds.has(authorId);
+
+    setFollowingIds((prev) => {
+      const next = new Set(prev);
+      if (isFollowing) next.delete(authorId);
+      else next.add(authorId);
+      return next;
+    });
+    setProfilesById((prev) => {
+      const targetCurr = prev[authorId];
+      const meCurr = prev[currentProfile.uid];
+      const next = { ...prev };
+      if (targetCurr) {
+        next[authorId] = {
+          ...targetCurr,
+          followersCount: Math.max(0, targetCurr.followersCount + (isFollowing ? -1 : 1)),
+        };
+      }
+      if (meCurr) {
+        next[currentProfile.uid] = {
+          ...meCurr,
+          followingCount: Math.max(0, meCurr.followingCount + (isFollowing ? -1 : 1)),
+        };
+      }
+      return next;
+    });
+
+    await toggleFollowUser(currentProfile, target, isFollowing);
   };
 
   const handleStartMessage = async (targetUid: string) => {
@@ -1431,42 +2212,46 @@ export default function App() {
   const handleMarkChatRead = (chatId: string) => {
     const conv = conversations.find((c) => c.id === chatId);
     if (!conv) return;
-    void markConversationRead(conv, currentProfile.uid);
+    void markConversationRead(conv, currentProfile.uid).catch(() => {});
   };
 
   const handleCompleteLesson = async (lessonId: string, xpReward: number) => {
     const alreadyDone = (learningProgress?.completedLessonIds ?? []).includes(lessonId);
     if (!alreadyDone) {
       await awardLearnProgress({ xpGain: xpReward, completedLessonId: lessonId });
-      void trackAnalyticsEvent(currentProfile.uid, 'lesson_completed', lessonId);
+      void trackAnalyticsEvent(currentProfile.uid, 'lesson_completed', lessonId).catch(() => {});
       showToast(`Lesson completed · +${xpReward} XP`);
     }
   };
 
   const handleClickNotification = async (notif: NotificationItem) => {
     if (notif.unread) {
-      await markNotificationRead(notif.id);
+      void markNotificationRead(notif.id).catch(() => {});
     }
     setNotificationsOpen(false);
-    if (notif.type === 'message') {
-      if (notif.actorId) {
-        const convId = await startOrOpenConversation(currentProfile.uid, notif.actorId);
-        setActiveChatId(convId);
+    try {
+      if (notif.type === 'message') {
+        if (notif.actorId) {
+          const convId = await startOrOpenConversation(currentProfile.uid, notif.actorId);
+          setActiveChatId(convId);
+        }
+        setScreen('messages');
+      } else if (notif.type === 'follow' && notif.actorId) {
+        setViewingUserId(notif.actorId);
+      } else if (notif.postId) {
+        setScreen('pulse');
+        setCommentPostId(notif.postId);
+      } else if (notif.type === 'learn') {
+        setScreen('learn');
       }
-      setScreen('messages');
-    } else if (notif.type === 'follow' && notif.actorId) {
-      setViewingUserId(notif.actorId);
-    } else if (notif.postId) {
-      setScreen('pulse');
-      setCommentPostId(notif.postId);
-    } else if (notif.type === 'learn') {
-      setScreen('learn');
+    } catch {
+      // Ignore transient navigation/network failures
     }
   };
 
   const handleMarkAllNotificationsRead = () => {
     const unreadIds = rawNotifications.filter((n) => !n.read).map((n) => n.id);
-    void markAllNotificationsRead(unreadIds);
+    void markAllNotificationsRead(unreadIds).catch(() => {});
   };
 
   const activeCommentPost = findPostOrSample(commentPostId ?? '') ?? null;
@@ -1666,7 +2451,7 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => logoutUser(currentProfile.uid)}
+              onClick={() => void handleLogout()}
               aria-label="Log out"
               title="Log out"
               className="hidden xl:flex w-9 h-9 rounded-xl items-center justify-center text-[#8A8580] hover:text-[#F5F2EA] hover:bg-[#141414] transition-colors shrink-0"
@@ -1688,6 +2473,9 @@ export default function App() {
             <PulseScreen
               posts={pulsePosts}
               loadingPosts={loadingPosts}
+              hasMorePosts={hasMorePosts}
+              loadingMorePosts={loadingMorePosts}
+              onLoadMore={handleLoadMorePosts}
               currentUserId={currentProfile.uid}
               activeTopic={pulseTopic}
               feedMode={feedMode}
@@ -1858,7 +2646,7 @@ export default function App() {
               completedLessonsCount={(learningProgress?.completedLessonIds ?? []).length}
               posts={allRealPosts}
               onUpdateProfile={async (next) => {
-                await updateOwnProfile(currentProfile.uid, {
+                const updatedRow = await updateOwnProfile(currentProfile.uid, {
                   displayName: next.name,
                   username: next.handle,
                   bio: next.bio,
@@ -1866,6 +2654,52 @@ export default function App() {
                   interests: next.interests,
                   studyTopics: next.studyTopics,
                 });
+                const computedInitials =
+                  updatedRow?.initials ||
+                  next.name
+                    .trim()
+                    .split(/\s+/)
+                    .slice(0, 2)
+                    .map((w) => w[0]?.toUpperCase() || '')
+                    .join('') ||
+                  currentProfile.initials;
+
+                setProfilesById((prev) => {
+                  const base = prev[currentProfile.uid] ?? currentProfile;
+                  const nextProfile: DbProfile = updatedRow ?? {
+                    ...base,
+                    displayName: next.name,
+                    username: next.handle,
+                    bio: next.bio,
+                    avatarUrl: next.avatarUrl ?? '',
+                    initials: computedInitials,
+                    interests: next.interests,
+                    studyTopics: next.studyTopics,
+                    updatedAt: new Date().toISOString(),
+                  };
+                  return {
+                    ...prev,
+                    [currentProfile.uid]: nextProfile,
+                  };
+                });
+
+                setRawPosts((prev) =>
+                  prev.map((item) =>
+                    String(item.data.authorId) === currentProfile.uid
+                      ? {
+                          ...item,
+                          data: {
+                            ...item.data,
+                            authorAvatarUrl: next.avatarUrl ?? '',
+                            authorName: next.name,
+                            authorHandle: next.handle,
+                            authorInitials: computedInitials,
+                          },
+                        }
+                      : item
+                  )
+                );
+
                 showToast('Profile updated');
               }}
               onUpdateNotificationPrefs={async (next) => {
@@ -1892,14 +2726,16 @@ export default function App() {
                 }
                 showToast(`Invite link copied (@${currentProfile.username})`);
               }}
-              onShareProfile={async () => {
+              onShareProfile={() => {
                 const profileUrl = getDeepLinkUrl({ profile: currentProfile.uid });
-                try {
-                  await navigator.clipboard.writeText(profileUrl);
-                } catch {
-                  // Ignore clipboard failure
-                }
-                showToast('Profile link copied');
+                setShareTarget({
+                  id: currentProfile.uid,
+                  kind: 'profile',
+                  title: `@${currentProfile.username} on ZYNQ`,
+                  text: `Follow @${currentProfile.username} on ZYNQ`,
+                  url: profileUrl,
+                  authorHandle: currentProfile.username,
+                });
               }}
               onUnblockUser={async (targetUid) => {
                 await unblockUser(currentProfile.uid, targetUid);
@@ -1910,7 +2746,7 @@ export default function App() {
                 showToast(`Unmuted ${t}`);
               }}
               onOpenAdminPanel={() => setAdminOpen(true)}
-              onLogout={() => logoutUser(currentProfile.uid)}
+              onLogout={() => void handleLogout()}
               onToggleLike={handleToggleLike}
               onToggleSave={handleToggleSave}
               onVotePoll={handleVotePoll}
@@ -1985,6 +2821,8 @@ export default function App() {
               chats={chats}
               people={visiblePeople}
               activeChatId={activeChatId}
+              phoneVerified={Boolean(currentProfile.phoneVerified)}
+              phoneNumber={currentProfile.phoneNumber || ''}
               onSelectChat={setActiveChatId}
               onSendMessage={handleSendMessage}
               onMarkChatRead={handleMarkChatRead}
@@ -2004,6 +2842,7 @@ export default function App() {
               }}
               onReportChat={(target) => setReportTarget(target)}
               onBlockUser={handleBlockUser}
+              onOpenPhoneVerification={() => setPhoneVerificationOpen(true)}
               onBackToFeed={() => setScreen('pulse')}
             />
           )}
@@ -2329,14 +3168,16 @@ export default function App() {
         onClose={() => setViewingUserId(null)}
         onToggleFollow={handleToggleFollowPerson}
         onStartMessage={handleStartMessage}
-        onShareProfile={async (targetUid, handle) => {
+        onShareProfile={(targetUid, handle) => {
           const url = getDeepLinkUrl({ profile: targetUid });
-          try {
-            await navigator.clipboard.writeText(url);
-          } catch {
-            // Ignore clipboard fallback
-          }
-          showToast(`Copied @${handle}'s profile link`);
+          setShareTarget({
+            id: targetUid,
+            kind: 'profile',
+            title: `@${handle} on ZYNQ`,
+            text: `Check out @${handle}'s profile on ZYNQ`,
+            url,
+            authorHandle: handle,
+          });
         }}
         onBlockToggle={async (targetUid, handle, currentlyBlocked) => {
           if (currentlyBlocked) {
@@ -2403,11 +3244,111 @@ export default function App() {
         />
       )}
 
+      <ShareSheetModal
+        target={shareTarget}
+        onClose={() => setShareTarget(null)}
+        onShareCommitted={handleCommitShare}
+      />
+
+      <PhoneVerificationModal
+        open={phoneVerificationOpen}
+        phoneVerified={Boolean(currentProfile.phoneVerified)}
+        phoneNumber={currentProfile.phoneNumber || ''}
+        onClose={() => setPhoneVerificationOpen(false)}
+        onVerifyPhone={async (phoneNum) => {
+          await updateOwnProfile(currentProfile.uid, {
+            phoneVerified: true,
+            phoneNumber: phoneNum,
+          });
+          setProfilesById((prev) => ({
+            ...prev,
+            [currentProfile.uid]: {
+              ...(prev[currentProfile.uid] ?? currentProfile),
+              phoneVerified: true,
+              phoneNumber: phoneNum,
+            },
+          }));
+          showToast('Phone number verified successfully. Real-time chat & notifications enabled.');
+        }}
+      />
+
+      {passwordRecoveryOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-[90] bg-black/80 flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (recoveryPassword.length < 6) {
+                setRecoveryError('Password must be at least 6 characters.');
+                return;
+              }
+              setRecoveryBusy(true);
+              setRecoveryError(null);
+              try {
+                await updateUserPassword(recoveryPassword);
+                setPasswordRecoveryOpen(false);
+                setRecoveryPassword('');
+                showToast('Password updated! You can now log in with your email and password.');
+              } catch (err: any) {
+                setRecoveryError(err?.message || 'Could not update password. Please try again.');
+              } finally {
+                setRecoveryBusy(false);
+              }
+            }}
+            className="w-full max-w-[380px] bg-[#141414] border border-[#262626] rounded-2xl p-5 space-y-4 shadow-2xl"
+          >
+            <div>
+              <h2 className="text-[18px] font-heading font-bold text-[#F5F2EA]">
+                Set your password
+              </h2>
+              <p className="mt-1 text-[13px] text-[#A8A29E]">
+                Choose a new password for {supabaseUser.email}.
+              </p>
+            </div>
+            <input
+              type="password"
+              required
+              minLength={6}
+              value={recoveryPassword}
+              onChange={(e) => setRecoveryPassword(e.target.value)}
+              placeholder="New password (at least 6 characters)"
+              className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#0A0A0A] border border-[#262626] text-[14px] text-[#F5F2EA] focus:outline-none focus:border-[#FF6B35]"
+            />
+            {recoveryError && (
+              <p className="text-[12.5px] text-[#F87171]">{recoveryError}</p>
+            )}
+            <div className="flex gap-2 justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  setPasswordRecoveryOpen(false);
+                  setRecoveryPassword('');
+                  setRecoveryError(null);
+                }}
+                className="px-4 min-h-[40px] rounded-xl bg-[#1C1C1C] text-[13px] text-[#A8A29E] hover:text-[#F5F2EA]"
+              >
+                Skip
+              </button>
+              <button
+                type="submit"
+                disabled={recoveryBusy}
+                className="px-4 min-h-[40px] rounded-xl bg-[#FF6B35] text-[#0A0A0A] text-[13px] font-semibold hover:bg-[#ff7c4d] disabled:opacity-50"
+              >
+                {recoveryBusy ? 'Saving…' : 'Save password'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* Quiet Toast */}
       {toast && (
         <div
           role="status"
-          className="fixed top-[calc(var(--mobile-header-h)+0.75rem)] lg:top-16 left-1/2 -translate-x-1/2 z-50 max-w-[calc(100vw-2rem)] px-4 py-2.5 rounded-full bg-[#141414] border border-[#262626] text-[13px] text-[#F5F2EA] text-center break-words shadow-lg"
+          className="fixed top-[calc(var(--mobile-header-h)+0.75rem)] lg:top-16 left-1/2 -translate-x-1/2 z-[80] max-w-[calc(100vw-2rem)] px-4 py-2.5 rounded-full bg-[#141414] border border-[#262626] text-[13px] text-[#F5F2EA] text-center break-words shadow-lg"
         >
           {toast}
         </div>

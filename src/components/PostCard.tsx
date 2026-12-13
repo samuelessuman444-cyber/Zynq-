@@ -123,6 +123,7 @@ export const PostCard: React.FC<PostCardProps> = ({
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const { resolved: videoResolved, resolving: videoResolving } = useResolvedMediaUrl(post.videoUrl);
   const { resolved: posterResolved } = useResolvedMediaUrl(post.videoPosterUrl);
 
   useEffect(() => {
@@ -135,14 +136,14 @@ export const PostCard: React.FC<PostCardProps> = ({
 
   useEffect(() => {
     const el = videoRef.current;
-    if (!el || !post.videoUrl) return;
+    if (!el || !videoResolved) return;
     el.muted = muted;
     if (playing) {
       el.play().catch(() => setPlaying(false));
     } else {
       el.pause();
     }
-  }, [playing, muted, post.videoUrl]);
+  }, [playing, muted, videoResolved]);
 
   const totalVotes = post.pollOptions
     ? post.pollOptions.reduce((sum, opt) => sum + opt.votes, 0)
@@ -376,7 +377,7 @@ export const PostCard: React.FC<PostCardProps> = ({
                 >
                   <video
                     ref={videoRef}
-                    src={post.videoUrl}
+                    src={videoResolved}
                     poster={posterResolved}
                     playsInline
                     loop
@@ -392,7 +393,7 @@ export const PostCard: React.FC<PostCardProps> = ({
                     }}
                     className="w-full max-h-[440px] aspect-[9/16] object-cover"
                   />
-                  {buffering && playing && (
+                  {(videoResolving || (buffering && playing)) && (
                     <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
                       <Loader2 className="w-6 h-6 text-[#FF6B35] animate-spin" />
                     </div>
@@ -662,9 +663,12 @@ export const PostCard: React.FC<PostCardProps> = ({
 
             <button
               type="button"
-              onClick={() => onShare(post.id)}
+              onClick={(e) => {
+                e.stopPropagation();
+                onShare(post.id);
+              }}
               aria-label="Share"
-              className="min-h-[44px] min-w-[44px] px-2.5 rounded-lg inline-flex items-center justify-center gap-1.5 text-[13px] text-[#8A8580] hover:text-[#D6C7B2] hover:bg-[#161616] tabular-nums transition-colors"
+              className="min-h-[44px] min-w-[44px] px-2.5 rounded-lg inline-flex items-center justify-center gap-1.5 text-[13px] text-[#8A8580] hover:text-[#D6C7B2] hover:bg-[#161616] active:scale-95 tabular-nums transition-all cursor-pointer"
             >
               <Share2 className="w-[17px] h-[17px]" />
               <span>{post.shares}</span>

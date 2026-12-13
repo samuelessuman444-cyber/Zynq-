@@ -107,6 +107,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
       setError(err instanceof Error ? err.message : 'Could not upload avatar.');
     } finally {
       setUploading(false);
+      e.target.value = '';
     }
   };
 

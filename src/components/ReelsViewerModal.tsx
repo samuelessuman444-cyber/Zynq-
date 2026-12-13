@@ -70,6 +70,8 @@ export const ReelsViewerModal: React.FC<ReelsViewerModalProps> = ({
 
   const activeReel = reels[index] ?? null;
   const nextReel = reels[index + 1] ?? null;
+  const { resolved: activeVideoResolved, resolving: activeVideoResolving } = useResolvedMediaUrl(activeReel?.videoUrl);
+  const { resolved: nextVideoResolved } = useResolvedMediaUrl(nextReel?.videoUrl);
   const { resolved: posterResolved } = useResolvedMediaUrl(activeReel?.videoPosterUrl);
 
   useEffect(() => {
@@ -83,7 +85,7 @@ export const ReelsViewerModal: React.FC<ReelsViewerModalProps> = ({
   // Real <video> playback control
   useEffect(() => {
     const el = videoRef.current;
-    if (!el || !activeReel?.videoUrl) return;
+    if (!el || !activeVideoResolved) return;
     el.muted = muted;
     if (playing) {
       el.play().catch(() => {
@@ -95,7 +97,7 @@ export const ReelsViewerModal: React.FC<ReelsViewerModalProps> = ({
     } else {
       el.pause();
     }
-  }, [playing, muted, activeReel?.id, activeReel?.videoUrl]);
+  }, [playing, muted, activeReel?.id, activeVideoResolved]);
 
   // Fallback simulated progress bar for sample demo reels without mp4
   useEffect(() => {
@@ -162,10 +164,10 @@ export const ReelsViewerModal: React.FC<ReelsViewerModalProps> = ({
       }}
     >
       {/* Hidden preloader for next reel */}
-      {nextReel?.videoUrl && (
+      {nextReel && nextVideoResolved && (
         <video
           key={`preload-${nextReel.id}`}
-          src={nextReel.videoUrl}
+          src={nextVideoResolved}
           preload="auto"
           muted
           playsInline
@@ -220,7 +222,7 @@ export const ReelsViewerModal: React.FC<ReelsViewerModalProps> = ({
             <video
               ref={videoRef}
               key={activeReel.id}
-              src={activeReel.videoUrl}
+              src={activeVideoResolved}
               poster={posterResolved}
               playsInline
               loop
@@ -251,7 +253,7 @@ export const ReelsViewerModal: React.FC<ReelsViewerModalProps> = ({
           )}
 
           {/* Buffering indicator */}
-          {buffering && activeReel.videoUrl && (
+          {(activeVideoResolving || buffering) && activeReel.videoUrl && (
             <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
               <div className="w-12 h-12 rounded-full bg-[#0A0A0A]/80 border border-[#262626] flex items-center justify-center">
                 <Loader2 className="w-5 h-5 text-[#FF6B35] animate-spin" />
@@ -397,8 +399,11 @@ export const ReelsViewerModal: React.FC<ReelsViewerModalProps> = ({
 
               <button
                 type="button"
-                onClick={() => onShare(activeReel.id)}
-                className="min-w-[44px] min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[#F5F2EA]"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onShare(activeReel.id);
+                }}
+                className="min-w-[44px] min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[#F5F2EA] active:scale-95 transition-transform cursor-pointer"
                 aria-label="Share reel"
               >
                 <Share2 className="w-5 h-5" />

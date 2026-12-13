@@ -16,6 +16,9 @@ import { PostCard } from './PostCard';
 interface PulseScreenProps {
   posts: FeedPost[];
   loadingPosts?: boolean;
+  hasMorePosts?: boolean;
+  loadingMorePosts?: boolean;
+  onLoadMore?: () => void;
   currentUserId: string;
   activeTopic: TopicName | 'All';
   feedMode: 'smart' | 'latest';
@@ -52,6 +55,9 @@ interface PulseScreenProps {
 export const PulseScreen: React.FC<PulseScreenProps> = ({
   posts,
   loadingPosts = false,
+  hasMorePosts = false,
+  loadingMorePosts = false,
+  onLoadMore,
   currentUserId,
   activeTopic,
   feedMode,
@@ -83,6 +89,7 @@ export const PulseScreen: React.FC<PulseScreenProps> = ({
     activeTopic === 'All' ? 'Technology' : activeTopic
   );
   const [publishing, setPublishing] = useState(false);
+  const [quickError, setQuickError] = useState<string | null>(null);
 
   const filteredPosts =
     activeTopic === 'All'
@@ -93,9 +100,18 @@ export const PulseScreen: React.FC<PulseScreenProps> = ({
     e.preventDefault();
     if (!quickText.trim() || publishing) return;
     setPublishing(true);
+    setQuickError(null);
     try {
       await onQuickPost(quickText.trim(), quickTopic);
       setQuickText('');
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : err && typeof err === 'object' && 'message' in err && typeof (err as any).message === 'string'
+          ? (err as any).message
+          : 'Failed to publish post.';
+      setQuickError(msg);
     } finally {
       setPublishing(false);
     }
@@ -280,6 +296,11 @@ export const PulseScreen: React.FC<PulseScreenProps> = ({
               </button>
             </div>
           </div>
+          {quickError && (
+            <p role="alert" className="mt-2 text-[12px] text-[#B45349] break-words">
+              {quickError}
+            </p>
+          )}
         </div>
       </form>
 
@@ -332,6 +353,20 @@ export const PulseScreen: React.FC<PulseScreenProps> = ({
             <p className="text-[13px] text-[#A8A29E] mt-1">
               Publish the first note, reel, image, poll, or mini-lesson above.
             </p>
+          </div>
+        )}
+
+        {hasMorePosts && onLoadMore && !loadingPosts && (
+          <div className="px-4 py-4 border-b border-[#262626] flex justify-center">
+            <button
+              type="button"
+              disabled={loadingMorePosts}
+              onClick={onLoadMore}
+              className="min-h-[44px] px-5 py-2 rounded-xl bg-[#141414] border border-[#262626] text-[13px] font-medium text-[#D6C7B2] hover:border-[#FF6B35] hover:text-[#F5F2EA] disabled:opacity-50 inline-flex items-center justify-center gap-2 transition-colors"
+            >
+              {loadingMorePosts && <Loader2 className="w-3.5 h-3.5 animate-spin text-[#FF6B35]" />}
+              {loadingMorePosts ? 'Loading older posts…' : 'Load older posts'}
+            </button>
           </div>
         )}
       </div>

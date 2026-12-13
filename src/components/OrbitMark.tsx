@@ -194,12 +194,13 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
 
   useEffect(() => {
     setFailed(false);
-  }, [resolvedAvatar]);
+  }, [avatarUrl, resolvedAvatar]);
 
   return (
     <div className="relative shrink-0">
       {resolvedAvatar && !failed ? (
         <img
+          key={resolvedAvatar}
           src={resolvedAvatar}
           alt={name}
           referrerPolicy="no-referrer"

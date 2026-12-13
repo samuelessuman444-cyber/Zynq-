@@ -18,7 +18,7 @@ import {
   uploadReelVideo,
 } from '../services/zynqDb';
 import { PostKind, TopicName } from '../types/zynq';
-import { ResolvedImg } from './OrbitMark';
+import { ResolvedImg, useResolvedMediaUrl } from './OrbitMark';
 
 export type ComposerMode = 'post' | 'image' | 'video' | 'poll' | 'question' | 'lesson';
 
@@ -87,6 +87,7 @@ export const CreateScreen: React.FC<CreateScreenProps> = ({
 
   // Reel video state
   const [videoUrl, setVideoUrl] = useState('');
+  const { resolved: resolvedVideoPreview } = useResolvedMediaUrl(videoUrl);
   const [videoPosterUrl, setVideoPosterUrl] = useState('');
   const [uploadingVideo, setUploadingVideo] = useState(false);
   const [uploadingThumb, setUploadingThumb] = useState(false);
@@ -119,6 +120,15 @@ export const CreateScreen: React.FC<CreateScreenProps> = ({
     (mode !== 'question' || questionPrompt.trim().length > 0) &&
     (mode !== 'lesson' || (lessonTitle.trim().length > 0 && lessonTakeaway.trim().length > 0));
 
+  const formatErr = (err: unknown, fallback: string) => {
+    if (err instanceof Error && err.message) return err.message;
+    if (err && typeof err === 'object' && 'message' in err && typeof (err as any).message === 'string') {
+      const details = typeof (err as any).details === 'string' ? (err as any).details : '';
+      return details ? `${(err as any).message} — ${details}` : (err as any).message;
+    }
+    return fallback;
+  };
+
   const handleImageFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -129,7 +139,7 @@ export const CreateScreen: React.FC<CreateScreenProps> = ({
       setImageUrl(url);
       if (mode === 'post') setMode('image');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to upload image.');
+      setError(formatErr(err, 'Failed to upload image.'));
     } finally {
       setUploadingImage(false);
     }
@@ -157,7 +167,7 @@ export const CreateScreen: React.FC<CreateScreenProps> = ({
         if (poster) setVideoPosterUrl(poster);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to upload reel video.');
+      setError(formatErr(err, 'Failed to upload reel video.'));
     } finally {
       setUploadingVideo(false);
     }
@@ -172,7 +182,7 @@ export const CreateScreen: React.FC<CreateScreenProps> = ({
       const url = await uploadImageAsset(file, userId, 'posts');
       setVideoPosterUrl(url);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to upload thumbnail.');
+      setError(formatErr(err, 'Failed to upload thumbnail.'));
     } finally {
       setUploadingThumb(false);
     }
@@ -197,7 +207,7 @@ export const CreateScreen: React.FC<CreateScreenProps> = ({
       });
       setActiveDraftId(id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not save draft.');
+      setError(formatErr(err, 'Could not save draft.'));
     } finally {
       setSavingDraft(false);
     }
@@ -258,7 +268,7 @@ export const CreateScreen: React.FC<CreateScreenProps> = ({
       setLessonTakeaway('');
       setActiveDraftId(undefined);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to publish post.');
+      setError(formatErr(err, 'Failed to publish post.'));
     } finally {
       setSubmitting(false);
     }
@@ -487,7 +497,7 @@ export const CreateScreen: React.FC<CreateScreenProps> = ({
                 </div>
 
                 <video
-                  src={videoUrl}
+                  src={resolvedVideoPreview}
                   controls
                   playsInline
                   className="w-full max-h-[340px] aspect-[9/16] rounded-xl border border-[#262626] bg-[#0A0A0A] object-cover"

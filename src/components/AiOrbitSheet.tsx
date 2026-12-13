@@ -8,14 +8,16 @@ import {
   Lightbulb,
   ListFilter,
   Loader2,
+  Square,
   Trash2,
   X,
+  Zap,
 } from 'lucide-react';
 import { ALL_STUDY_TOPICS, FREE_DAILY_AI_LIMIT } from '../data/learnCatalog';
 import { TOPICS } from '../data/mockData';
 import {
   DbAiChatMessage,
-  askOrbitAi,
+  askOrbitAiStream,
   clearAiChatHistory,
   saveAiChatMessage,
 } from '../services/zynqDb';
@@ -49,6 +51,16 @@ const ACTIONS: { id: AiActionMode; label: string; icon: React.ReactNode }[] = [
   { id: 'quiz', label: 'Quiz me', icon: <HelpCircle className="w-3.5 h-3.5" /> },
   { id: 'idea', label: 'Create idea', icon: <Lightbulb className="w-3.5 h-3.5" /> },
 ];
+
+const AI_SPEED_STORAGE_KEY = 'zynq_ai_speed_mode';
+
+function readStoredSpeedMode(): 'fast' | 'deep' {
+  try {
+    return window.localStorage.getItem(AI_SPEED_STORAGE_KEY) === 'deep' ? 'deep' : 'fast';
+  } catch {
+    return 'fast';
+  }
+}
 
 const AiMiniQuizCard: React.FC<{ quiz: AiQuizData }> = ({ quiz }) => {
   const [picked, setPicked] = useState<number | null>(null);
@@ -106,40 +118,83 @@ export const AiOrbitSheet: React.FC<AiOrbitSheetProps> = ({
   const [open, setOpen] = useState(false);
   const [mode, setMode] = useState<AiActionMode>('explain');
   const [topic, setTopic] = useState<StudyTopicName>('Mathematics');
+  const [speedMode, setSpeedMode] = useState<'fast' | 'deep'>(readStoredSpeedMode);
   const [customPrompt, setCustomPrompt] = useState('');
+  const [activeContext, setActiveContext] = useState<AiContextAttachment | null>(null);
   const [thinking, setThinking] = useState(false);
   const [pendingPrompt, setPendingPrompt] = useState<string | null>(null);
+  const [streamingText, setStreamingText] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [clearing, setClearing] = useState(false);
   const listEndRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const activeRunIdRef = useRef(0);
 
   const topicChoices = Array.from(new Set([...TOPICS, ...ALL_STUDY_TOPICS]));
   const quotaReached = !isPremiumOrOwner && aiUsedToday >= FREE_DAILY_AI_LIMIT;
+
+  const toggleSpeedMode = () => {
+    setSpeedMode((prev) => {
+      const next = prev === 'fast' ? 'deep' : 'fast';
+      try {
+        window.localStorage.setItem(AI_SPEED_STORAGE_KEY, next);
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const handleStopRequest = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    activeRunIdRef.current += 1;
+    setThinking(false);
+    setPendingPrompt(null);
+    setStreamingText('');
+  };
 
   const runAiRequest = async (opts: {
     selectedMode: AiActionMode;
     selectedTopic: StudyTopicName;
     promptText: string;
     context?: AiContextAttachment | null;
+    clearInputOnSuccess?: boolean;
   }) => {
-    if (thinking) return;
     if (!isPremiumOrOwner && aiUsedToday >= FREE_DAILY_AI_LIMIT) {
       setError(`Daily free limit of ${FREE_DAILY_AI_LIMIT} AI messages reached.`);
       return;
     }
 
+    // Cancel any previous in-flight request cleanly so new triggers always work
+    if (abortRef.current) {
+      abortRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const runId = ++activeRunIdRef.current;
+
+    const trimmedPrompt = opts.promptText.trim();
     const userDisplay =
-      opts.promptText.trim() ||
+      trimmedPrompt ||
       (opts.selectedMode === 'explain'
         ? `Explain a core concept in ${opts.selectedTopic}`
         : opts.selectedMode === 'summarize'
         ? `Summarize what matters most in ${opts.selectedTopic}`
         : opts.selectedMode === 'quiz'
         ? `Quiz me on ${opts.selectedTopic}`
-        : `Give me an original post idea for ${opts.selectedTopic}`);
+        : opts.selectedMode === 'idea'
+        ? `Give me an original post idea for ${opts.selectedTopic}`
+        : `Tell me something insightful about ${opts.selectedTopic}`);
 
     setThinking(true);
     setPendingPrompt(userDisplay);
+    setStreamingText('');
     setError(null);
+    if (opts.clearInputOnSuccess && trimmedPrompt) {
+      setCustomPrompt('');
+    }
 
     try {
       const recentHistory = chatHistory.slice(-6).map((m) => ({
@@ -147,13 +202,22 @@ export const AiOrbitSheet: React.FC<AiOrbitSheetProps> = ({
         text: m.text,
       }));
 
-      const reply = await askOrbitAi({
+      const reply = await askOrbitAiStream({
         mode: opts.selectedMode,
         topic: opts.selectedTopic,
-        prompt: opts.promptText.trim() || userDisplay,
+        prompt: trimmedPrompt || userDisplay,
         contextText: opts.context?.text,
         history: recentHistory,
+        speed: speedMode,
+        signal: controller.signal,
+        onDelta: (partial) => {
+          if (activeRunIdRef.current === runId) {
+            setStreamingText(partial);
+          }
+        },
       });
+
+      if (activeRunIdRef.current !== runId) return;
 
       const savedUser = await saveAiChatMessage({
         userId,
@@ -175,12 +239,24 @@ export const AiOrbitSheet: React.FC<AiOrbitSheetProps> = ({
       });
 
       onMessagesSaved?.([savedUser, savedAssistant]);
-      onAiUsed?.(`${opts.selectedMode}:${opts.selectedTopic}`);
+      onAiUsed?.(`${opts.selectedMode}:${opts.selectedTopic}:${speedMode}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Orbit AI could not respond.');
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      if (activeRunIdRef.current === runId) {
+        if (opts.clearInputOnSuccess && trimmedPrompt) {
+          setCustomPrompt((curr) => curr || trimmedPrompt);
+        }
+        setError(err instanceof Error ? err.message : 'Orbit AI could not respond.');
+      }
     } finally {
-      setPendingPrompt(null);
-      setThinking(false);
+      if (activeRunIdRef.current === runId) {
+        abortRef.current = null;
+        setPendingPrompt(null);
+        setStreamingText('');
+        setThinking(false);
+      }
     }
   };
 
@@ -188,6 +264,7 @@ export const AiOrbitSheet: React.FC<AiOrbitSheetProps> = ({
     if (!externalContext) return;
     setOpen(true);
     setTopic(externalContext.topic);
+    setActiveContext(externalContext);
     const targetMode = externalContext.defaultMode ?? 'explain';
     setMode(targetMode);
     void runAiRequest({
@@ -206,19 +283,39 @@ export const AiOrbitSheet: React.FC<AiOrbitSheetProps> = ({
 
   useEffect(() => {
     if (open) {
-      listEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      listEndRef.current?.scrollIntoView({ behavior: streamingText ? 'auto' : 'smooth' });
     }
-  }, [open, chatHistory.length, thinking]);
+  }, [open, chatHistory.length, thinking, streamingText]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const handleAsk = async (e: React.FormEvent) => {
     e.preventDefault();
     if (thinking || quotaReached) return;
     const promptText = customPrompt.trim();
-    setCustomPrompt('');
     await runAiRequest({
       selectedMode: promptText ? 'chat' : mode,
       selectedTopic: topic,
       promptText,
+      context: activeContext,
+      clearInputOnSuccess: Boolean(promptText),
+    });
+  };
+
+  const handleQuickAction = (actId: AiActionMode) => {
+    if (thinking || quotaReached) return;
+    setMode(actId);
+    const typed = customPrompt.trim();
+    void runAiRequest({
+      selectedMode: actId,
+      selectedTopic: topic,
+      promptText: typed,
+      context: activeContext,
+      clearInputOnSuccess: Boolean(typed),
     });
   };
 
@@ -273,7 +370,7 @@ export const AiOrbitSheet: React.FC<AiOrbitSheetProps> = ({
         <div
           role="dialog"
           aria-label="Orbit AI assistant"
-          className={`fixed right-3 left-3 sm:left-auto sm:right-4 sm:w-[375px] lg:bottom-20 lg:right-6 z-50 bg-[#141414] border border-[#262626] rounded-xl p-3.5 sm:p-4 flex flex-col max-h-[70dvh] ${
+          className={`fixed right-3 left-3 sm:left-auto sm:right-4 sm:w-[375px] lg:bottom-20 lg:right-6 z-[65] bg-[#141414] border border-[#262626] rounded-xl p-3.5 sm:p-4 flex flex-col max-h-[72dvh] shadow-2xl ${
             liftAboveComposer
               ? 'bottom-[calc(var(--mobile-nav-h)+8rem)]'
               : 'bottom-[calc(var(--mobile-nav-h)+4.25rem)]'
@@ -295,17 +392,38 @@ export const AiOrbitSheet: React.FC<AiOrbitSheetProps> = ({
                 Explain posts, recap lessons, quiz, or spark ideas
               </p>
             </div>
-            <div className="flex items-center gap-0.5 shrink-0">
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={toggleSpeedMode}
+                aria-label={speedMode === 'fast' ? 'AI Speed: Fast mode enabled' : 'AI Speed: Deep mode enabled'}
+                title={speedMode === 'fast' ? 'Instant Fast AI enabled (click for Deep reasoning)' : 'Deep reasoning enabled (click for Fast AI)'}
+                className={`min-h-[36px] sm:min-h-[30px] px-2 py-1 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1 transition-colors ${
+                  speedMode === 'fast'
+                    ? 'bg-[#1F1A17] border-[#FF6B35] text-[#FF6B35]'
+                    : 'bg-[#101010] border-[#262626] text-[#D6C7B2] hover:border-[#3A3734]'
+                }`}
+              >
+                <Zap className="w-3 h-3" />
+                <span>{speedMode === 'fast' ? 'Fast' : 'Deep'}</span>
+              </button>
               {chatHistory.length > 0 && (
                 <button
                   type="button"
+                  disabled={clearing}
                   onClick={async () => {
-                    await clearAiChatHistory(chatHistory.map((m) => m.id));
-                    onHistoryCleared?.();
+                    setClearing(true);
+                    try {
+                      await clearAiChatHistory(chatHistory.map((m) => m.id));
+                      onHistoryCleared?.();
+                      setError(null);
+                    } finally {
+                      setClearing(false);
+                    }
                   }}
                   aria-label="Clear AI history"
                   title="Clear AI history"
-                  className="w-11 h-11 sm:w-8 sm:h-8 rounded-lg flex items-center justify-center text-[#A8A29E] hover:text-[#F5F2EA]"
+                  className="w-10 h-10 sm:w-8 sm:h-8 rounded-lg flex items-center justify-center text-[#A8A29E] hover:text-[#F5F2EA] disabled:opacity-50"
                 >
                   <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                 </button>
@@ -314,7 +432,7 @@ export const AiOrbitSheet: React.FC<AiOrbitSheetProps> = ({
                 type="button"
                 onClick={() => setOpen(false)}
                 aria-label="Close Orbit AI"
-                className="w-11 h-11 sm:w-8 sm:h-8 -mr-2 sm:mr-0 rounded-lg flex items-center justify-center text-[#A8A29E] hover:text-[#F5F2EA]"
+                className="w-10 h-10 sm:w-8 sm:h-8 -mr-1.5 sm:mr-0 rounded-lg flex items-center justify-center text-[#A8A29E] hover:text-[#F5F2EA]"
               >
                 <X className="w-5 h-5 sm:w-4 sm:h-4" />
               </button>
@@ -322,7 +440,7 @@ export const AiOrbitSheet: React.FC<AiOrbitSheetProps> = ({
           </div>
 
           {/* 4 Core Quick Actions */}
-          <div className="mt-2.5 grid grid-cols-1 min-[360px]:grid-cols-2 gap-1.5 shrink-0">
+          <div className="mt-2.5 grid grid-cols-2 gap-1.5 shrink-0">
             {ACTIONS.map((act) => {
               const active = mode === act.id;
               return (
@@ -330,14 +448,7 @@ export const AiOrbitSheet: React.FC<AiOrbitSheetProps> = ({
                   key={act.id}
                   type="button"
                   disabled={thinking || quotaReached}
-                  onClick={() => {
-                    setMode(act.id);
-                    void runAiRequest({
-                      selectedMode: act.id,
-                      selectedTopic: topic,
-                      promptText: '',
-                    });
-                  }}
+                  onClick={() => handleQuickAction(act.id)}
                   className={`min-h-[44px] sm:min-h-[34px] px-2.5 py-1.5 rounded-lg border text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 ${
                     active
                       ? 'bg-[#1F1A17] border-[#FF6B35] text-[#F5F2EA]'
@@ -360,7 +471,7 @@ export const AiOrbitSheet: React.FC<AiOrbitSheetProps> = ({
                 key={t}
                 type="button"
                 onClick={() => setTopic(t)}
-                className={`min-h-[44px] sm:min-h-[28px] px-2.5 sm:px-2 py-1 rounded text-[11.5px] sm:text-[11px] whitespace-nowrap shrink-0 border ${
+                className={`min-h-[36px] sm:min-h-[28px] px-2.5 sm:px-2 py-1 rounded text-[11.5px] sm:text-[11px] whitespace-nowrap shrink-0 border ${
                   topic === t
                     ? 'bg-[#1B1B1B] border-[#D6C7B2] text-[#F5F2EA]'
                     : 'bg-[#101010] border-[#262626] text-[#A8A29E]'
@@ -371,12 +482,32 @@ export const AiOrbitSheet: React.FC<AiOrbitSheetProps> = ({
             ))}
           </div>
 
+          {/* Attached Post / Lesson Context Banner */}
+          {activeContext && (
+            <div className="mt-2 px-2.5 py-1.5 rounded-lg bg-[#1A1411] border border-[#3A2B24] flex items-center justify-between gap-2 shrink-0">
+              <span className="text-[11px] text-[#D6C7B2] truncate">
+                Context: {activeContext.label}
+              </span>
+              <button
+                type="button"
+                onClick={() => setActiveContext(null)}
+                aria-label="Detach AI context"
+                className="w-6 h-6 rounded flex items-center justify-center text-[#A8A29E] hover:text-[#F5F2EA] shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Saved Conversation Thread */}
-          <div className="mt-2.5 flex-1 min-h-[160px] overflow-y-auto space-y-2 p-2.5 rounded-lg bg-[#0E0E0E] border border-[#262626]">
+          <div className="mt-2.5 flex-1 min-h-[150px] overflow-y-auto space-y-2 p-2.5 rounded-lg bg-[#0E0E0E] border border-[#262626]">
             {chatHistory.length === 0 && !thinking && (
               <p className="text-[12.5px] text-[#A8A29E] leading-relaxed">
-                Pick an action above or ask anything about {topic}. Your Orbit AI chat
-                history stays saved to your account.
+                Pick an action above or ask anything about {topic}.{' '}
+                {speedMode === 'fast'
+                  ? 'Fast streaming AI is enabled'
+                  : 'Deep reasoning AI is enabled'}{' '}
+                and your chat history stays saved to your account.
               </p>
             )}
 
@@ -431,7 +562,16 @@ export const AiOrbitSheet: React.FC<AiOrbitSheetProps> = ({
               </div>
             )}
 
-            {thinking && (
+            {thinking && streamingText && (
+              <div className="flex flex-col items-start">
+                <div className="max-w-[92%] px-3 py-2 rounded-lg text-[12.5px] leading-relaxed whitespace-pre-line break-words [overflow-wrap:anywhere] bg-[#141414] border border-[#242424] text-[#F5F2EA]">
+                  {streamingText}
+                  <span className="inline-block w-1.5 h-3.5 ml-1 align-middle bg-[#FF6B35] animate-pulse" />
+                </div>
+              </div>
+            )}
+
+            {thinking && !streamingText && (
               <div className="flex items-center gap-2 text-[12px] text-[#A8A29E] py-1">
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-[#FF6B35]" />
                 <span>Orbit AI is thinking…</span>
@@ -467,24 +607,42 @@ export const AiOrbitSheet: React.FC<AiOrbitSheetProps> = ({
           {/* Quick Prompt Input */}
           <form onSubmit={handleAsk} className="mt-2.5 flex items-center gap-2 shrink-0">
             <input
+              ref={inputRef}
               type="text"
               value={customPrompt}
               disabled={quotaReached}
+              enterKeyHint="send"
               onChange={(e) => setCustomPrompt(e.target.value)}
               placeholder={
                 quotaReached
                   ? 'Daily free AI limit reached'
+                  : activeContext
+                  ? `Ask about ${activeContext.label}…`
                   : `Ask about ${topic}…`
               }
               className="flex-1 min-w-0 min-h-[44px] h-11 sm:h-9 px-3 rounded-lg bg-[#0A0A0A] border border-[#262626] text-[16px] sm:text-[12px] text-[#F5F2EA] placeholder:text-[#6B6661] focus:outline-none focus:border-[#D6C7B2] disabled:opacity-50"
             />
-            <button
-              type="submit"
-              disabled={thinking || quotaReached}
-              className="min-h-[44px] h-11 sm:h-9 px-3.5 rounded-lg bg-[#1B1B1B] border border-[#262626] text-[13px] sm:text-[12px] font-medium text-[#F5F2EA] hover:border-[#FF6B35] transition-colors disabled:opacity-50 shrink-0"
-            >
-              Ask
-            </button>
+            {thinking ? (
+              <button
+                key="stop-ai-btn"
+                type="button"
+                onClick={handleStopRequest}
+                aria-label="Stop AI response"
+                className="min-h-[44px] h-11 sm:h-9 px-3.5 rounded-lg bg-[#1F1A17] border border-[#FF6B35] text-[13px] sm:text-[12px] font-medium text-[#FF6B35] inline-flex items-center gap-1.5 shrink-0"
+              >
+                <Square className="w-3 h-3 fill-current" />
+                Stop
+              </button>
+            ) : (
+              <button
+                key="ask-ai-btn"
+                type="submit"
+                disabled={quotaReached}
+                className="min-h-[44px] h-11 sm:h-9 px-3.5 rounded-lg bg-[#1B1B1B] border border-[#262626] text-[13px] sm:text-[12px] font-medium text-[#F5F2EA] hover:border-[#FF6B35] transition-colors disabled:opacity-50 shrink-0"
+              >
+                Ask
+              </button>
+            )}
           </form>
         </div>
       )}

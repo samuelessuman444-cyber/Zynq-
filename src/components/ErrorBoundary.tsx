@@ -50,12 +50,33 @@ export class ErrorBoundary extends React.Component<
   }
 
   private handleWindowError = (event: ErrorEvent) => {
-    if (event.message && !event.message.includes('ResizeObserver')) {
+    const msg = String(event.message || event.error?.message || '');
+    const src = String(event.filename || '');
+    if (
+      msg.includes('ResizeObserver') ||
+      src.includes('@vite/client') ||
+      /WebSocket closed without opened|vite:ws|SendBeforeConnectError|^Load failed$/i.test(msg)
+    ) {
+      event.preventDefault();
+      return;
+    }
+    if (event.message) {
       console.error('ZYNQ global error:', event.error || event.message);
     }
   };
 
   private handleUnhandledRejection = (event: PromiseRejectionEvent) => {
+    const reasonMsg = String(event.reason?.message || event.reason || '');
+    const reasonStack = String(event.reason?.stack || '');
+    if (
+      reasonStack.includes('@vite/client') ||
+      /WebSocket closed without opened|vite:ws|SendBeforeConnectError|^Load failed$|Failed to fetch|The operation was aborted|AbortError/i.test(
+        reasonMsg
+      )
+    ) {
+      event.preventDefault();
+      return;
+    }
     console.error('ZYNQ unhandled promise rejection:', event.reason);
   };
 

@@ -8,6 +8,8 @@ interface MessagesScreenProps {
   chats: ChatThread[];
   people: Author[];
   activeChatId: string | null;
+  phoneVerified?: boolean;
+  phoneNumber?: string;
   onSelectChat: (chatId: string) => void;
   onSendMessage: (chatId: string, recipientUid: string, text: string) => Promise<void> | void;
   onMarkChatRead: (chatId: string) => void;
@@ -15,6 +17,7 @@ interface MessagesScreenProps {
   onSelectAuthor: (authorId: string) => void;
   onReportChat?: (target: ReportDraftTarget) => void;
   onBlockUser?: (uid: string, handle: string) => void;
+  onOpenPhoneVerification: () => void;
   onBackToFeed: () => void;
 }
 
@@ -23,6 +26,8 @@ export const MessagesScreen: React.FC<MessagesScreenProps> = ({
   chats,
   people,
   activeChatId,
+  phoneVerified = false,
+  phoneNumber = '',
   onSelectChat,
   onSendMessage,
   onMarkChatRead,
@@ -30,6 +35,7 @@ export const MessagesScreen: React.FC<MessagesScreenProps> = ({
   onSelectAuthor,
   onReportChat,
   onBlockUser,
+  onOpenPhoneVerification,
   onBackToFeed,
 }) => {
   const [mobileShowThread, setMobileShowThread] = useState(Boolean(activeChatId));
@@ -56,6 +62,10 @@ export const MessagesScreen: React.FC<MessagesScreenProps> = ({
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!phoneVerified) {
+      onOpenPhoneVerification();
+      return;
+    }
     if (!activeChat || !draft.trim() || sending) return;
     setSending(true);
     setSendError(null);
@@ -89,7 +99,13 @@ export const MessagesScreen: React.FC<MessagesScreenProps> = ({
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setPickerOpen(true)}
+              onClick={() => {
+                if (!phoneVerified) {
+                  onOpenPhoneVerification();
+                  return;
+                }
+                setPickerOpen(true);
+              }}
               aria-label="Start new conversation"
               className="min-h-[44px] sm:min-h-[34px] px-3 py-1.5 rounded-lg bg-[#141414] border border-[#262626] text-[12.5px] sm:text-[12px] font-medium text-[#F5F2EA] hover:border-[#FF6B35] inline-flex items-center gap-1 transition-colors"
             >
@@ -105,6 +121,26 @@ export const MessagesScreen: React.FC<MessagesScreenProps> = ({
             </button>
           </div>
         </div>
+
+        {!phoneVerified && (
+          <div className="px-3 py-2.5 bg-[#1F1A17] border-b border-[#3A2B24] flex items-center justify-between gap-2 shrink-0">
+            <div className="min-w-0">
+              <div className="text-[12px] font-semibold text-[#FF6B35]">
+                WhatsApp-Style Chat Verification Required
+              </div>
+              <div className="text-[11px] text-[#A8A29E] truncate">
+                Verify your mobile number to chat and get live updates.
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenPhoneVerification}
+              className="min-h-[36px] sm:min-h-[30px] px-3 py-1 rounded-lg bg-[#FF6B35] text-[#0A0A0A] text-[11.5px] font-semibold shrink-0"
+            >
+              Verify
+            </button>
+          </div>
+        )}
 
         <div className="flex-1 min-h-0 divide-y divide-[#1E1E1E] overflow-y-auto">
           {chats.length > 0 ? (
