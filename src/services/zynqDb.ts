@@ -1812,7 +1812,7 @@ export async function askOrbitAi(
 
     if (res.status === 405) {
       throw new Error(
-        'Orbit AI endpoint returned 405 (Method Not Allowed). Ensure the site is deployed with the /api Netlify Functions backend and GEMINI_API_KEY configured.'
+        'Orbit AI endpoint returned 405 (Method Not Allowed). This site is deployed as a static host without the server API running. On Render, deploy as a Node Web Service (npm start) instead of a Static Site and set GEMINI_API_KEY; on Netlify, deploy the full repo with Netlify Functions and GEMINI_API_KEY.'
       );
     }
 
@@ -1900,7 +1900,7 @@ export async function askOrbitAiStream(opts: {
 
     if (res.status === 405) {
       throw new Error(
-        'Orbit AI endpoint returned 405 (Method Not Allowed). Ensure the site is deployed with the /api Netlify Functions backend and GEMINI_API_KEY configured.'
+        'Orbit AI endpoint returned 405 (Method Not Allowed). This site is deployed as a static host without the server API running. On Render, deploy as a Node Web Service (npm start) instead of a Static Site and set GEMINI_API_KEY; on Netlify, deploy the full repo with Netlify Functions and GEMINI_API_KEY.'
       );
     }
 
